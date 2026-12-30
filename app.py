@@ -7476,7 +7476,7 @@ table.ro tbody tr:hover td,.ops-page table.ops-table tbody tr:hover td{backgroun
 .wrap>[id^="v"]{padding:18px 0 48px;animation:cnxModuleIn .5s cubic-bezier(.2,.8,.2,1) both}
 .matrix-page-title,.insights-head,.ops-page .ops-head,.smart-hero,#vBulk .bulk-head,#vTarget>.insights-head,#vPayments>.insights-head{
   position:relative!important;overflow:hidden!important;background:var(--cn-panel) !important;border:1px solid rgba(123,91,33,.14)!important;border-radius:24px!important;padding:21px 24px!important;margin:4px 0 18px!important;box-shadow:none !important;color:var(--cn-ink) !important}
-.matrix-page-title:after,.insights-head:after,.ops-page .ops-head:after,.smart-hero:after{content:"";position:absolute;width:190px;height:190px;border-radius:50%;right:-74px;top:-92px;background:var(--cn-panel);pointer-events:none}
+.matrix-page-title:after,.insights-head:after,.ops-page .ops-head:after,.smart-hero:after{content:none!important;display:none!important}
 .matrix-page-title,.insights-title,.ops-page .ops-title,.smart-hero-title{font-family:Inter,"Segoe UI",Arial,sans-serif !important;font-size:clamp(27px,3vw,39px)!important;line-height:1!important;font-weight:650!important;letter-spacing:.1px!important;color:var(--cn-ink) !important;text-transform:none!important}
 .insights-sub,.ops-page .ops-sub,.smart-hero-sub{color:var(--cn-primary)!important;font-size:11px!important;line-height:1.65!important;font-weight:650!important;margin-top:8px!important}
 /* Keep dashboard headings clean: explanatory Hindi/English subtitle lines are hidden. */
