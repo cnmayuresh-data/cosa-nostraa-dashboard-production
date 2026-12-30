@@ -5011,48 +5011,78 @@ def _wake_space():
         print("Space wake ping:", type(_e).__name__)
 
 
-def _space_http_embedding(path):
-    """Call the HF Space over Gradio's REST API (needs only requests)."""
+def _space_root():
     host = str(SPACE_ID or "").strip().lower().replace("/", "-").replace("_", "-").replace(".", "-")
-    root = "https://%s.hf.space" % host
+    return "https://%s.hf.space" % host
+
+
+def _space_keep_awake():
+    """Ping the Space so a free server is not asleep when someone searches."""
     headers = {"Authorization": "Bearer " + HF_TOKEN} if HF_TOKEN else {}
-    last = ""
-    for attempt in range(3):
+    while True:
         try:
-            r = requests.get(root + "/config", headers=headers, timeout=(15, 60))
+            r = requests.get(_space_root() + "/config", headers=headers, timeout=(15, 60))
+            print("[finder] Space ping: HTTP", r.status_code, flush=True)
+        except Exception as e:
+            print("[finder] Space ping failed:", type(e).__name__, flush=True)
+        time.sleep(3 * 3600)
+
+
+def _space_http_embedding(path, budget=170):
+    """Call the HF Space over Gradio's REST API, never longer than `budget` seconds."""
+    root = _space_root()
+    headers = {"Authorization": "Bearer " + HF_TOKEN} if HF_TOKEN else {}
+    deadline = time.time() + budget
+    step, last = "waking the Space", ""
+    def left(cap):
+        remaining = deadline - time.time()
+        if remaining <= 1:
+            raise TimeoutError("time limit reached")
+        return (min(15, remaining), min(cap, remaining))
+    while time.time() < deadline - 2:
+        try:
+            step = "waking the Space"
+            r = requests.get(root + "/config", headers=headers, timeout=left(30))
+            if r.status_code in (401, 403, 404):
+                last = "HTTP %s: check SPACE_ID, and HF_TOKEN if the Space is private" % r.status_code
+                break
             r.raise_for_status()
             cfg = r.json()
             base = root + str(cfg.get("api_prefix") or "").rstrip("/")
             names = [d.get("api_name") for d in cfg.get("dependencies", []) if isinstance(d.get("api_name"), str)]
             api = "predict" if "predict" in names or not names else names[0]
+            step = "uploading the image"
             with open(path, "rb") as f:
-                up = requests.post(base + "/upload", headers=headers, timeout=(15, 90),
+                up = requests.post(base + "/upload", headers=headers, timeout=left(60),
                                    files={"files": ("query.jpg", f, "image/jpeg")})
             up.raise_for_status()
             payload = {"data": [{"path": up.json()[0], "meta": {"_type": "gradio.FileData"}}]}
-            call = requests.post(base + "/call/" + api, headers=headers, json=payload, timeout=(15, 60))
+            step = "running the model"
+            call = requests.post(base + "/call/" + api, headers=headers, json=payload, timeout=left(30))
             call.raise_for_status()
-            res = requests.get(base + "/call/%s/%s" % (api, call.json()["event_id"]),
-                               headers=headers, timeout=(15, 180))
-            res.raise_for_status()
-            event = ""
-            for line in res.content.decode("utf-8").splitlines():
-                if line.startswith("event:"):
-                    event = line[6:].strip()
-                elif line.startswith("data:") and event == "error":
-                    raise RuntimeError("Space returned an error: " + line[5:].strip()[:100])
-                elif line.startswith("data:") and event == "complete":
-                    v = np.asarray(json.loads(line[5:])[0], dtype=np.float32).reshape(-1)
-                    if v.shape[0] != 768:
-                        raise RuntimeError("unexpected embedding size %s" % (v.shape,))
-                    _HF_LAST_ERROR["msg"] = ""
-                    return v / (np.linalg.norm(v) + 1e-9)
+            with requests.get(base + "/call/%s/%s" % (api, call.json()["event_id"]),
+                              headers=headers, timeout=left(60), stream=True) as res:
+                res.raise_for_status()
+                event = ""
+                for raw in res.iter_lines(chunk_size=1):
+                    left(1)
+                    line = raw.decode("utf-8")
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:") and event == "error":
+                        raise RuntimeError("Space returned an error: " + line[5:].strip()[:100])
+                    elif line.startswith("data:") and event == "complete":
+                        v = np.asarray(json.loads(line[5:])[0], dtype=np.float32).reshape(-1)
+                        if v.shape[0] != 768:
+                            raise RuntimeError("unexpected embedding size %s" % (v.shape,))
+                        _HF_LAST_ERROR["msg"] = ""
+                        return v / (np.linalg.norm(v) + 1e-9)
             raise RuntimeError("Space sent no result")
         except Exception as e:
-            last = f"{type(e).__name__}: {str(e)[:140]}"
-            print("Space HTTP embed error:", last)
-            time.sleep(5)
-    _HF_LAST_ERROR["msg"] = last
+            last = f"{type(e).__name__}: {str(e)[:100]}"
+            print("[finder] failed while", step, "-", last, flush=True)
+            time.sleep(min(5, max(0, deadline - time.time())))
+    _HF_LAST_ERROR["msg"] = "failed while %s (%s)" % (step, last)
     return None
 
 
@@ -8296,7 +8326,6 @@ if(!document.getElementById('lgSubmit').disabled)doLogin()}</script>
   <div class="cn-menu-group" id="g_web" data-group-name="website & returns">
     <button type="button" class="cn-menu-group-head" aria-expanded="false" onclick="cnxToggleMenuGroup('g_web')"><span class="cn-menu-icon"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M4 9h16M8 13h5"/></svg></span><span class="cn-menu-group-name">Website &amp; Returns</span><span class="cn-menu-group-count">4</span><svg class="cn-menu-group-chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
     <div class="cn-menu-group-body">
-    <button class="menu-item" id="m40" onclick="showTab('webtop50')"><span class="cn-menu-icon"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg></span><span>Website Best Sellers</span></button>
     <button class="menu-item" id="m35" onclick="showTab('webreturns')"><span class="cn-menu-icon"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h5"/><path d="m15 17 2 2 4-5"/></svg></span><span>Website Returns</span><span style="margin-left:auto;padding:2px 6px;border-radius:999px;background:#1d6f42;color:#fff;font-size:7px;font-weight:900">LIVE</span></button>
     <button class="menu-item" id="m36" onclick="showTab('weboos')"><span class="cn-menu-icon"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h5"/><path d="M16 4v5M13.5 6.5H18.5"/></svg></span><span>Website OOS Audit</span><span style="margin-left:auto;padding:2px 6px;border-radius:999px;background:#b3261e;color:#fff;font-size:7px;font-weight:900">LIVE</span></button>
     <button class="menu-item" id="m34" onclick="showTab('returns')"><span class="cn-menu-icon"><svg viewBox="0 0 24 24"><path d="M9 7 5 11l4 4"/><path d="M5 11h9a5 5 0 0 1 5 5v2"/><path d="M15 5h4v4"/></svg></span><span>Returns</span></button>
@@ -10420,13 +10449,7 @@ function cnxEnableAllCategoryMultiSelects(){
 }
 function fmt(n){ return '₹' + (Number(n)||0).toLocaleString('en-IN',{maximumFractionDigits:2}); }
 function cnxFmtQty(n){return (Number(n)||0).toLocaleString('en-IN',{maximumFractionDigits:4});}
-function cnxPayoutDisclosure(id,count){
- const host=document.getElementById(id);if(!host)return;
- let note=host.querySelector('.cn-payout-disclosure');
- if(!count||LOGIN_ROLE==='employee'){if(note)note.remove();return;}
- if(!note){note=document.createElement('small');note.className='cn-payout-disclosure';note.style.cssText='display:block;color:inherit;margin-top:5px;font-size:11px;line-height:1.3';host.append(note);}
- note.textContent=cnxFmtQty(count)+' payout row(s) missing or partial; revenue is known payout only.';
-}
+function cnxPayoutDisclosure(id,count){}
 function safeText(v){ return (v === null || v === undefined) ? '' : String(v); }
 function giftSetStoneDetails(sku){
   return _giftSetStoneMap[String(sku || '').trim().toUpperCase()] || '';
@@ -16124,6 +16147,11 @@ function loadTarget(){
     .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
     .then(d => {
       host.style.opacity = '';
+      if (d.loading){
+        host.innerHTML = '<div class="home-empty" style="padding:30px">Preparing target data after server restart… ' + (d.seconds || 0) + 's</div>';
+        setTimeout(() => { if (currentTab === 'target') loadTarget(); }, 8000);
+        return;
+      }
       if (d.error){ host.innerHTML = '<div class="home-empty" style="padding:30px">' + escHtml(d.error) + '</div>'; return; }
       _tgtData = d;
       if (!_tgtFilled){
@@ -27428,7 +27456,7 @@ document.addEventListener('focusout', () => { if (_liveInvPending) setTimeout(()
 (function(){
 'use strict';
 const byId=id=>document.getElementById(id), root=()=>byId('appRoot');
-const meta=[{"key":"home","view":"vHome","menu":"m1","label":"Home","group":"Ungrouped","description":"","filterIds":["cnxDateFrom","cnxDateTo"]},{"key":"finder","view":"vFinder","menu":"m4","label":"SKU Finder","group":"Sku Info","description":"","filterIds":[]},{"key":"skudetails","view":"vSkudetails","menu":"m5","label":"SKU Details","group":"Sku Info","description":"Applies to all filtered SKU values, the product snapshot, sales/return trend charts, net-revenue contribution, channel & marketplace charts, KPIs and the transaction table below. ECom and SOR options are matched from the COSA Customer Name.","filterIds":["sdSearchBox","sdCnClassFilter","sdD1","sdD2","sdTypeChecks","sdEcomChecks","sdSorChecks"]},{"key":"matrix","view":"vMatrix","menu":"m2","label":"Overall Details","group":"Sales & Orders","description":"0 selected Select Visible Clear","filterIds":["fSearch","fSkuSearch","fPasteSkus","fCust","fSaleMode","fTaxon","fRelClass","fCnTag","fStatus","fFY","fPlat","fMrp","fLaunch","fD1","fD2","skuChecklist","fTypeChecks","fEcomChecks","fSorChecks","fChanChecks","fMonthYearChecks"]},{"key":"repeat","view":"vRepeat","menu":"m3","label":"Repeat Orders","group":"Sales & Orders","description":"SOR customer / channel select ya search karne par enable hota hai","filterIds":["rSearch","rPasteSkus","rTaxon","rCollSearch","rSaleMode","rD1","rD2","rCust","cfSku","cfSoldQty","cfInvStock","cfInvWip","cfForecast","cfReorder","cfRemark","rTypeChecks","rChanChecks","rEcomChecks","rSorChecks","rCollChecks","rPackChecks"]},{"key":"consumerrepeat","view":"vConsumerRepeat","menu":"m37","label":"Repeat Customers","group":"Sales & Orders","description":"Simple last-1-year view of who bought again, how quickly they came back, how many repeat purchases they made, and their Website AOV.","filterIds":["crrFrom","crrTo","crrSearch"]},{"key":"saleshistory","view":"vSalesHistory","menu":"m41","label":"Sales History","group":"Sales & Orders","description":"","filterIds":["shSearch"]},{"key":"salescomparison","view":"vSalesComparison","menu":"m31","label":"Sales Comparison","group":"Sales & Orders","description":"Compares All Product AF-column CN classifications against Cosa Nostraa sales. Unclassified names are excluded from the two comparison groups.","filterIds":["scD1","scD2","scType","scTaxon","scProductGroup","scAovD1","scAovD2","scAovChannel","scAovMrpView","scOrderPreset","scOrderType","scOrderDateA","scOrderDateB","scOrderSkuSearch"]},{"key":"salesanomaly","view":"vSalesAnomaly","menu":"m27","label":"Sales Anomaly","group":"Sales & Orders","description":"Automatically flags sudden sales drops, unusual sales spikes, return-rate increases, recent stock receipts without sales, and negative or structurally incorrect revenue entries.","filterIds":["anomType","anomGroup","anomChannel","anomTaxon","anomWindow","anomSeverity","anomBaseline","anomSearch"]},{"key":"concentration","view":"vConcentration","menu":"m28","label":"Sales Concentration","group":"Sales & Orders","description":"Shows how much selected-period sales depend on a small number of products, channels, cities and categories. Top-product dependency and revenue at risk update with every filter.","filterIds":["concD1","concD2","concSource","concGroup","concTaxon","concType","concChannel","concThreshold","concSearch","concTopPlatform","concTopRank"]},{"key":"demandpatterns","view":"vDemandPatterns","menu":"m29","label":"Demand Patterns","group":"Sales & Orders","description":"Uses Order Date across Website, Purchase, Myntra, Nykaa, Ajio, Tata, Flipkart and Amazon to find Monday–Sunday demand, weekend behaviour, payday impact and the best sale day for every SKU.","filterIds":["dpD1","dpD2","dpGroup","dpTaxon","dpType","dpChannel","dpSearch","dpMetric","dpFestD1","dpFestD2"]},{"key":"atrisk","view":"vAtrisk","menu":"m16","label":"At-Risk Customers","group":"Sales & Orders","description":"","filterIds":["arGap"]},{"key":"taxon","view":"vTaxon","menu":"m18","label":"Taxon Details","group":"Sales & Orders","description":"Click a taxon name to see its Top 50 SKUs.","filterIds":["txD1","txD2","txDrillSort","txTypeChecks"]},{"key":"webtop50","view":"vWebTop50","menu":"m40","label":"Website Best Sellers","group":"Website & Returns","description":"","filterIds":["wtFrom","wtTo","wtSearch"]},{"key":"webreturns","view":"vWebsiteReturns","menu":"m35","label":"Website Returns","group":"Website & Returns","description":"All Website orders with return/RTO matching, delivery-stage split, Website SKU mapping and COD / Prepaid classification.","filterIds":["wrOrderD1","wrOrderD2","wrD1","wrD2","wrStatusD1","wrStatusD2","wrPaymentMode","wrPayMin","wrPayMax","wrOrigin","wrDestination","wrStatusDescription","wrStatusGroup","wrReason","wrSku","wrSearch","wrTableSparsh","wrTableStatusGroup","wrTablePageSize"]},{"key":"weboos","view":"vWebsiteOos","menu":"m36","label":"Website OOS Audit","group":"Website & Returns","description":"Open this tab to crawl the live website.","filterIds":["woSearch","woStockView","woThreshold"]},{"key":"returns","view":"vReturns","menu":"m34","label":"Returns","group":"Website & Returns","description":"Marketplace and non-Website returns only. Website courier/RTO returns are now tracked separately in the Website Returns tab.","filterIds":["retD1","retD2","retSearch","retChannel"]},{"key":"target","view":"vTarget","menu":"m10","label":"Target","group":"Target & Pricing","description":"Net Revenue view: Amazon combines the original Amazon/Flipkart sheet column W (Payout to Seller) with additional Amazon rows from cossa_orderdate column I (Net Revenue). Blinkit uses COSA column I.","filterIds":["tgtMonth","tgtStake","tgtChannel","drgMonth","nlAsOf"]},{"key":"discount","view":"vDiscount","menu":"m12","label":"Discount Leakage","group":"Target & Pricing","description":"","filterIds":["discMin","discSort"]},{"key":"bulk","view":"vBulk","menu":"m21","label":"Bulk","group":"Target & Pricing","description":"Add one or multiple SKUs to instantly build a combo using each SKU's MRP from the All Product (Inventory) sheet and product photo.","filterIds":["bulkSkuInput","bulkDiscount"]},{"key":"production","view":"vProduction","menu":"m13","label":"Production","group":"Production & Stock","description":"","filterIds":["prodChannel","prodBalance","prodSort","prodType","prodTaxon","prodSku","prodOrderNo","prodOD1","prodOD2","prodDeliveryDate","prodDD1","prodDD2"]},{"key":"wipreceive","view":"vWipReceive","menu":"m38","label":"WIP Receive","group":"Production & Stock","description":"","filterIds":["wiprFrom","wiprTo","wiprType","wiprSearch","wiprOrderNo","wiprChannel","wiprBal","wiprDelivery","wiprWeek","wiprPasteSkus","wmOrderNo","wmSku","wmFrom","wmTo","wmChannel","wmType","wmBal","wmDelivery","wmWeek","wmPasteSkus","woOrderNo","woChannel","woType"]},{"key":"oos","view":"vOos","menu":"m22","label":"OOS","group":"Production & Stock","description":"Products likely to run out of stock based on sales in the latest 30 days. Stock cover uses sellable stock; WIP is shown separately.","filterIds":["oosGroup","oosTaxon"]},{"key":"repeatplanner","view":"vRepeatPlanner","menu":"m23","label":"Auto Repeat Planner","group":"Production & Stock","description":"Suggested Repeat Qty = expected sales during lead time + extra safety stock − current stock − WIP. Period Sales means total sold quantity in the selected 7/15/30/90-day period; negative suggestions are shown as zero.","filterIds":["rpSearch","rpGroup","rpTaxon","rpWindow","rpLeadDays","rpSafetyDays","rpNeedOnly","rpMinDrr"]},{"key":"comborisk","view":"vComboRisk","menu":"m24","label":"Combo Production Risk","group":"Production & Stock","description":"Shows every CMB affected by a child-SKU shortage. Possible blocked combo quantity compares expected CMB sales with the child SKU's sellable stock, without counting the same child twice in one CMB.","filterIds":["crSearch","crChildSearch","crCmb","crRelation","crGroup","crTaxon","crHorizon","crRiskOnly","crIncludeWip","crChildChecks"]},{"key":"ooslost","view":"vOosLost","menu":"m30","label":"OOS Lost Sales","group":"Production & Stock","description":"Estimates missed quantity and revenue for products currently out of stock, using sales before the stockout, estimated days without stock and average selling price.","filterIds":["olsGroup","olsTaxon","olsType","olsChannel","olsWindow","olsCap","olsMinDrr","olsSearch"]},{"key":"ramyana","view":"vRamyana","menu":"m39","label":"Ramayana","group":"Collections & Seasonal","description":"","filterIds":["ryFrom","ryTo","rySearch","ryStockF","ryCustF","ryThemeF","rcFrom","rcTo","rcSearch","rcCustF","rcThemeF","ryoFrom","ryoTo","ryoSearch","ryoCustF","ryoThemeF","ryChanChecks","ryEcomChecks","rySorChecks","ryTaxonChecks","rcChanChecks","rcEcomChecks","rcSorChecks","rcDimChecks","ryoChanChecks","ryoEcomChecks","ryoSorChecks"]},{"key":"rakhi","view":"vRakhi","menu":"m20","label":"Rakhi","group":"Collections & Seasonal","description":"Curated Rakhi SKU list (RKH + CMB gift sets) — overall stock, WIP, orders, run-rate and repeat-order health, FY 2026-27. Website payment mix uses COD column M: 0 = Prepaid, 1 = COD.","filterIds":["rkhTypeFilter"]},{"key":"operations","view":"vOperations","menu":"m32","label":"Operations","group":"Operations & Insights","description":"Shows CMBs that can be assembled now. Usable child stock is Inventory Stock plus Blocked Qty from All Product. WIP is not used. Shared stock is divided equally, with higher-selling CMBs receiving any final incomplete round first.","filterIds":["opAvailPaste","opAvailSearch","opAvailChildSearch"]},{"key":"smartops","view":"vSmartOps","menu":"m25","label":"Smart Alerts & Ageing","group":"Operations & Insights","description":"How long each product has gone without a sale, along with its stock and WIP, followed by a high-sale / low-stock planning table.","filterIds":["iaBucket","iaLaunch","iaGroup","iaTaxon","iaSearch","iaStockOnly","hsMode","hsPeriod","hsHighSale","hsLowSale","hsHighStock","hsLaunch","hsGroup","hsTaxon","hsSearch"]},{"key":"opportunity","view":"vOpportunity","menu":"m26","label":"SKU Opportunity Score","group":"Operations & Insights","description":"The 0–100 score combines sales growth, available stock and return rate. Sales growth compares the selected recent period with the equal period immediately before it.","filterIds":["oppSearch","oppGroup","oppTaxon","oppWindow","oppAction","oppMinScore","oppRows"]},{"key":"payments","view":"vPayments","menu":"m17","label":"Payments","group":"Ungrouped","description":"","filterIds":["payTag","paySearch","payView","payDelTag","payDelSearch","payPurT1","payPurSearch","payPurT2","payPurSearch2"]},{"key":"help","view":"vHelp","menu":"m11","label":"Help","group":"Ungrouped","description":"","filterIds":["helpText"]}];
+const meta=[{"key":"home","view":"vHome","menu":"m1","label":"Home","group":"Ungrouped","description":"","filterIds":["cnxDateFrom","cnxDateTo"]},{"key":"finder","view":"vFinder","menu":"m4","label":"SKU Finder","group":"Sku Info","description":"","filterIds":[]},{"key":"skudetails","view":"vSkudetails","menu":"m5","label":"SKU Details","group":"Sku Info","description":"Applies to all filtered SKU values, the product snapshot, sales/return trend charts, net-revenue contribution, channel & marketplace charts, KPIs and the transaction table below. ECom and SOR options are matched from the COSA Customer Name.","filterIds":["sdSearchBox","sdCnClassFilter","sdD1","sdD2","sdTypeChecks","sdEcomChecks","sdSorChecks"]},{"key":"matrix","view":"vMatrix","menu":"m2","label":"Overall Details","group":"Sales & Orders","description":"0 selected Select Visible Clear","filterIds":["fSearch","fSkuSearch","fPasteSkus","fCust","fSaleMode","fTaxon","fRelClass","fCnTag","fStatus","fFY","fPlat","fMrp","fLaunch","fD1","fD2","skuChecklist","fTypeChecks","fEcomChecks","fSorChecks","fChanChecks","fMonthYearChecks"]},{"key":"repeat","view":"vRepeat","menu":"m3","label":"Repeat Orders","group":"Sales & Orders","description":"SOR customer / channel select ya search karne par enable hota hai","filterIds":["rSearch","rPasteSkus","rTaxon","rCollSearch","rSaleMode","rD1","rD2","rCust","cfSku","cfSoldQty","cfInvStock","cfInvWip","cfForecast","cfReorder","cfRemark","rTypeChecks","rChanChecks","rEcomChecks","rSorChecks","rCollChecks","rPackChecks"]},{"key":"consumerrepeat","view":"vConsumerRepeat","menu":"m37","label":"Repeat Customers","group":"Sales & Orders","description":"Simple last-1-year view of who bought again, how quickly they came back, how many repeat purchases they made, and their Website AOV.","filterIds":["crrFrom","crrTo","crrSearch"]},{"key":"saleshistory","view":"vSalesHistory","menu":"m41","label":"Sales History","group":"Sales & Orders","description":"","filterIds":["shSearch"]},{"key":"salescomparison","view":"vSalesComparison","menu":"m31","label":"Sales Comparison","group":"Sales & Orders","description":"Compares All Product AF-column CN classifications against Cosa Nostraa sales. Unclassified names are excluded from the two comparison groups.","filterIds":["scD1","scD2","scType","scTaxon","scProductGroup","scAovD1","scAovD2","scAovChannel","scAovMrpView","scOrderPreset","scOrderType","scOrderDateA","scOrderDateB","scOrderSkuSearch"]},{"key":"salesanomaly","view":"vSalesAnomaly","menu":"m27","label":"Sales Anomaly","group":"Sales & Orders","description":"Automatically flags sudden sales drops, unusual sales spikes, return-rate increases, recent stock receipts without sales, and negative or structurally incorrect revenue entries.","filterIds":["anomType","anomGroup","anomChannel","anomTaxon","anomWindow","anomSeverity","anomBaseline","anomSearch"]},{"key":"concentration","view":"vConcentration","menu":"m28","label":"Sales Concentration","group":"Sales & Orders","description":"Shows how much selected-period sales depend on a small number of products, channels, cities and categories. Top-product dependency and revenue at risk update with every filter.","filterIds":["concD1","concD2","concSource","concGroup","concTaxon","concType","concChannel","concThreshold","concSearch","concTopPlatform","concTopRank"]},{"key":"demandpatterns","view":"vDemandPatterns","menu":"m29","label":"Demand Patterns","group":"Sales & Orders","description":"Uses Order Date across Website, Purchase, Myntra, Nykaa, Ajio, Tata, Flipkart and Amazon to find Monday–Sunday demand, weekend behaviour, payday impact and the best sale day for every SKU.","filterIds":["dpD1","dpD2","dpGroup","dpTaxon","dpType","dpChannel","dpSearch","dpMetric","dpFestD1","dpFestD2"]},{"key":"atrisk","view":"vAtrisk","menu":"m16","label":"At-Risk Customers","group":"Sales & Orders","description":"","filterIds":["arGap"]},{"key":"taxon","view":"vTaxon","menu":"m18","label":"Taxon Details","group":"Sales & Orders","description":"Click a taxon name to see its Top 50 SKUs.","filterIds":["txD1","txD2","txDrillSort","txTypeChecks"]},{"key":"webreturns","view":"vWebsiteReturns","menu":"m35","label":"Website Returns","group":"Website & Returns","description":"All Website orders with return/RTO matching, delivery-stage split, Website SKU mapping and COD / Prepaid classification.","filterIds":["wrOrderD1","wrOrderD2","wrD1","wrD2","wrStatusD1","wrStatusD2","wrPaymentMode","wrPayMin","wrPayMax","wrOrigin","wrDestination","wrStatusDescription","wrStatusGroup","wrReason","wrSku","wrSearch","wrTableSparsh","wrTableStatusGroup","wrTablePageSize"]},{"key":"weboos","view":"vWebsiteOos","menu":"m36","label":"Website OOS Audit","group":"Website & Returns","description":"Open this tab to crawl the live website.","filterIds":["woSearch","woStockView","woThreshold"]},{"key":"returns","view":"vReturns","menu":"m34","label":"Returns","group":"Website & Returns","description":"Marketplace and non-Website returns only. Website courier/RTO returns are now tracked separately in the Website Returns tab.","filterIds":["retD1","retD2","retSearch","retChannel"]},{"key":"target","view":"vTarget","menu":"m10","label":"Target","group":"Target & Pricing","description":"Net Revenue view: Amazon combines the original Amazon/Flipkart sheet column W (Payout to Seller) with additional Amazon rows from cossa_orderdate column I (Net Revenue). Blinkit uses COSA column I.","filterIds":["tgtMonth","tgtStake","tgtChannel","drgMonth","nlAsOf"]},{"key":"discount","view":"vDiscount","menu":"m12","label":"Discount Leakage","group":"Target & Pricing","description":"","filterIds":["discMin","discSort"]},{"key":"bulk","view":"vBulk","menu":"m21","label":"Bulk","group":"Target & Pricing","description":"Add one or multiple SKUs to instantly build a combo using each SKU's MRP from the All Product (Inventory) sheet and product photo.","filterIds":["bulkSkuInput","bulkDiscount"]},{"key":"production","view":"vProduction","menu":"m13","label":"Production","group":"Production & Stock","description":"","filterIds":["prodChannel","prodBalance","prodSort","prodType","prodTaxon","prodSku","prodOrderNo","prodOD1","prodOD2","prodDeliveryDate","prodDD1","prodDD2"]},{"key":"wipreceive","view":"vWipReceive","menu":"m38","label":"WIP Receive","group":"Production & Stock","description":"","filterIds":["wiprFrom","wiprTo","wiprType","wiprSearch","wiprOrderNo","wiprChannel","wiprBal","wiprDelivery","wiprWeek","wiprPasteSkus","wmOrderNo","wmSku","wmFrom","wmTo","wmChannel","wmType","wmBal","wmDelivery","wmWeek","wmPasteSkus","woOrderNo","woChannel","woType"]},{"key":"oos","view":"vOos","menu":"m22","label":"OOS","group":"Production & Stock","description":"Products likely to run out of stock based on sales in the latest 30 days. Stock cover uses sellable stock; WIP is shown separately.","filterIds":["oosGroup","oosTaxon"]},{"key":"repeatplanner","view":"vRepeatPlanner","menu":"m23","label":"Auto Repeat Planner","group":"Production & Stock","description":"Suggested Repeat Qty = expected sales during lead time + extra safety stock − current stock − WIP. Period Sales means total sold quantity in the selected 7/15/30/90-day period; negative suggestions are shown as zero.","filterIds":["rpSearch","rpGroup","rpTaxon","rpWindow","rpLeadDays","rpSafetyDays","rpNeedOnly","rpMinDrr"]},{"key":"comborisk","view":"vComboRisk","menu":"m24","label":"Combo Production Risk","group":"Production & Stock","description":"Shows every CMB affected by a child-SKU shortage. Possible blocked combo quantity compares expected CMB sales with the child SKU's sellable stock, without counting the same child twice in one CMB.","filterIds":["crSearch","crChildSearch","crCmb","crRelation","crGroup","crTaxon","crHorizon","crRiskOnly","crIncludeWip","crChildChecks"]},{"key":"ooslost","view":"vOosLost","menu":"m30","label":"OOS Lost Sales","group":"Production & Stock","description":"Estimates missed quantity and revenue for products currently out of stock, using sales before the stockout, estimated days without stock and average selling price.","filterIds":["olsGroup","olsTaxon","olsType","olsChannel","olsWindow","olsCap","olsMinDrr","olsSearch"]},{"key":"ramyana","view":"vRamyana","menu":"m39","label":"Ramayana","group":"Collections & Seasonal","description":"","filterIds":["ryFrom","ryTo","rySearch","ryStockF","ryCustF","ryThemeF","rcFrom","rcTo","rcSearch","rcCustF","rcThemeF","ryoFrom","ryoTo","ryoSearch","ryoCustF","ryoThemeF","ryChanChecks","ryEcomChecks","rySorChecks","ryTaxonChecks","rcChanChecks","rcEcomChecks","rcSorChecks","rcDimChecks","ryoChanChecks","ryoEcomChecks","ryoSorChecks"]},{"key":"rakhi","view":"vRakhi","menu":"m20","label":"Rakhi","group":"Collections & Seasonal","description":"Curated Rakhi SKU list (RKH + CMB gift sets) — overall stock, WIP, orders, run-rate and repeat-order health, FY 2026-27. Website payment mix uses COD column M: 0 = Prepaid, 1 = COD.","filterIds":["rkhTypeFilter"]},{"key":"operations","view":"vOperations","menu":"m32","label":"Operations","group":"Operations & Insights","description":"Shows CMBs that can be assembled now. Usable child stock is Inventory Stock plus Blocked Qty from All Product. WIP is not used. Shared stock is divided equally, with higher-selling CMBs receiving any final incomplete round first.","filterIds":["opAvailPaste","opAvailSearch","opAvailChildSearch"]},{"key":"smartops","view":"vSmartOps","menu":"m25","label":"Smart Alerts & Ageing","group":"Operations & Insights","description":"How long each product has gone without a sale, along with its stock and WIP, followed by a high-sale / low-stock planning table.","filterIds":["iaBucket","iaLaunch","iaGroup","iaTaxon","iaSearch","iaStockOnly","hsMode","hsPeriod","hsHighSale","hsLowSale","hsHighStock","hsLaunch","hsGroup","hsTaxon","hsSearch"]},{"key":"opportunity","view":"vOpportunity","menu":"m26","label":"SKU Opportunity Score","group":"Operations & Insights","description":"The 0–100 score combines sales growth, available stock and return rate. Sales growth compares the selected recent period with the equal period immediately before it.","filterIds":["oppSearch","oppGroup","oppTaxon","oppWindow","oppAction","oppMinScore","oppRows"]},{"key":"payments","view":"vPayments","menu":"m17","label":"Payments","group":"Ungrouped","description":"","filterIds":["payTag","paySearch","payView","payDelTag","payDelSearch","payPurT1","payPurSearch","payPurT2","payPurSearch2"]},{"key":"help","view":"vHelp","menu":"m11","label":"Help","group":"Ungrouped","description":"","filterIds":["helpText"]}];
 const tableState=new WeakMap(), observedFilters=new WeakMap();
 let lastNonHome='skudetails', homeClosed=false;let current='', drawer=null, moved=[], copies=[], selected=[], pending=false, tablePending=false, toastTimer=0, stamp={};
 const store=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}};
@@ -27654,7 +27682,7 @@ const crumb=byId('appBarSub');if(crumb)crumb.textContent=(t.group==='Ungrouped'?
 updateLiveTag(t);}
 function updateLiveTag(t){const e=byId('cnLiveTag'+t.key);if(e)e.hidden=true}
 const originalFetch=window.fetch.bind(window);window.fetch=function(...args){return originalFetch(...args).then(response=>{try{const path=new URL(typeof args[0]==='string'?args[0]:args[0].url,location.href).pathname;for(const key of ['website-returns','website-oos','live-inventory'])if(response.ok&&path==='/api/'+key){stamp[key]=new Date();updateLiveTag(activeMeta())}}catch(e){}return response})}
-function installActions(view,t){const head=view.querySelector(':scope > .cn-page-heading .cn-page-actions');if(!head||head.dataset.actions)return;head.dataset.actions='1';const orig=Array.from(view.querySelectorAll('button[onclick]')).filter(b=>!b.closest('.cn-page-heading,.cn-filter-drawer,table')&&/export|download|refresh|print/i.test(b.textContent.trim()));orig.slice(0,4).forEach(b=>{const cl=btn(b.textContent.trim(),()=>b.click());head.append(cl)})}
+function installActions(view,t){const head=view.querySelector(':scope > .cn-page-heading .cn-page-actions');if(!head||head.dataset.actions)return;head.dataset.actions='1';const orig=Array.from(view.querySelectorAll('button[onclick]')).filter(b=>!b.closest('.cn-page-heading,.cn-filter-drawer,table')&&/export|download|refresh|print/i.test(b.textContent.trim()));orig.slice(0,4).filter((b,i,a)=>a.findIndex(x=>x.textContent.trim()===b.textContent.trim())===i).forEach(b=>{const cl=btn(b.textContent.trim(),()=>b.click());head.append(cl)})}
 function rowsOf(table){return Array.from(table.tBodies||[]).flatMap(b=>Array.from(b.rows)).filter(r=>r.cells.length&&!r.hidden&&r.style.display!=='none'&&!(r.cells.length===1&&r.cells[0].colSpan>1))}
 function updateTable(table,state){const rows=rowsOf(table);if(state.firstRow!==rows[0]||state.lastRow!==rows[rows.length-1]||state.rowLength!==rows.length){state.page=0;state.firstRow=rows[0];state.lastRow=rows[rows.length-1];state.rowLength=rows.length}const pageSize=state.pageSize, max=Math.max(1,Math.ceil(rows.length/pageSize));state.page=Math.max(0,Math.min(state.page,max-1));rows.forEach((r,i)=>r.classList.toggle('cn-page-hidden',!state.externalPaging&&rows.length>pageSize&&(i<state.page*pageSize||i>=(state.page+1)*pageSize)));state.count.textContent=rows.length.toLocaleString('en-IN')+' loaded rows';state.pageLabel.textContent=state.externalPaging?'Existing pagination':(state.page+1)+' / '+max;state.prev.disabled=state.externalPaging||state.page===0;state.next.disabled=state.externalPaging||state.page>=max-1;}
 function copyTable(table){const roleEmp=roleName()==='Employee';const lines=Array.from(table.rows).filter(r=>!r.classList.contains('cn-page-hidden')).map(r=>Array.from(r.cells).filter(c=>getComputedStyle(c).display!=='none'&&!(roleEmp&&c.classList.contains('rev-only'))).map(c=>c.innerText.replace(/\s+/g,' ').trim()).join('\t')).join('\n');if(navigator.clipboard?.writeText)navigator.clipboard.writeText(lines).then(()=>toast('Visible table copied.')).catch(()=>toast('Clipboard access is unavailable.'));else toast('Clipboard access is unavailable.')}
@@ -31234,6 +31262,28 @@ def _build_target_report(month_filter="", stake_filter="", channel_filter=""):
     }
 
 
+_TGT_WARM_LOCK = threading.Lock()
+_TGT_WARM = {"error": "", "since": 0.0}
+
+
+def _prewarm_target(force=False):
+    """Prepare Target tab data in the background so opening the tab does not wait."""
+    if not _TGT_WARM_LOCK.acquire(blocking=False):
+        return
+    start = time.time()
+    _TGT_WARM["since"] = start
+    try:
+        _fetch_target_rows()
+        _cossa_target_rows(force=force)
+        _TGT_WARM["error"] = ""
+        print(f"[target] data ready in {time.time()-start:.1f}s", flush=True)
+    except Exception as e:
+        _TGT_WARM["error"] = f"{type(e).__name__}: {str(e)[:200]}"
+        print("[target] load failed:", _TGT_WARM["error"], flush=True)
+    finally:
+        _TGT_WARM_LOCK.release()
+
+
 @app.route("/api/target")
 def api_target():
     if session.get("role") not in ("admin", "employee"):
@@ -31241,6 +31291,15 @@ def api_target():
     mf = request.args.get("month", "").strip()
     sf = request.args.get("stake", "").strip()
     chf = request.args.get("channel", "").strip()
+    if _TGT_COSSA_CACHE["rows"] is None and globals().get("_LAUNCHED"):
+        # First load after a restart: never hold the request open for minutes.
+        failed = _TGT_WARM["error"]
+        busy = _TGT_WARM_LOCK.locked()
+        if failed and not busy and time.time() - _TGT_WARM["since"] < 60:
+            return jsonify({"error": "Target data could not load: " + failed})
+        if not busy:
+            threading.Thread(target=_prewarm_target, daemon=True).start()
+        return jsonify({"loading": True, "seconds": int(time.time() - _TGT_WARM["since"]) if busy else 0})
     try:
         rep = _build_target_report(mf, sf, chf)
         return jsonify(rep)
@@ -37365,6 +37424,8 @@ def search():
             return jsonify({"error": "AI model not loaded — sku_finder.pkl is missing. Set the PKL_URL env var (Google Drive link) or add the pkl file to the repo."}), 500
         image_data = request.json["image"]
         img_bytes  = base64.b64decode(image_data.split(",")[1])
+        if CACHE.get("data") is None and globals().get("_LAUNCHED"):
+            return jsonify({"error": "Dashboard data is still loading after the restart. Try again in a few minutes."}), 503
         comp       = get_data()[0]
         _want_more = bool((request.json or {}).get("more"))
         results    = vision_search(img_bytes, comp, top_k=10, more_k=(10 if _want_more else 0))
@@ -38891,6 +38952,7 @@ def _warmup_and_refresh_loop():
             print("prebuild admin failed:", str(e)[:100])
         _wstage("ready", "Ready")
         print("WARMUP: data ready ✔")
+        _prewarm_target(force=True)
         if os.environ.get("EAGER_VISION") == "1":
             try:
                 init_vision(); _vision_self_test()
@@ -38906,6 +38968,7 @@ def _warmup_and_refresh_loop():
                 _wstage("ready", "Ready")
                 print("WARMUP: data ready ✔ (recovered)")
             _build_role_gz("admin")
+            _prewarm_target(force=True)
             try:
                 import resource
                 _mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
@@ -38958,6 +39021,8 @@ def _start_background_threads():
         _wstage("idle", "Background warm-up disabled by environment")
         return
     _LAUNCHED = True
+    if SPACE_ID:
+        threading.Thread(target=_space_keep_awake, daemon=True).start()
     _wstage("starting", "Dashboard server initialized; starting background data loader.")
     threading.Thread(target=_warmup_and_refresh_loop, daemon=True).start()
     try:
