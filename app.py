@@ -7379,6 +7379,8 @@ table.ro tbody tr:hover td,.ops-page table.ops-table tbody tr:hover td{backgroun
 .matrix-page-title:after,.insights-head:after,.ops-page .ops-head:after,.smart-hero:after{content:"";position:absolute;width:190px;height:190px;border-radius:50%;right:-74px;top:-92px;background:var(--cn-panel);pointer-events:none}
 .matrix-page-title,.insights-title,.ops-page .ops-title,.smart-hero-title{font-family:Inter,"Segoe UI",Arial,sans-serif !important;font-size:clamp(27px,3vw,39px)!important;line-height:1!important;font-weight:650!important;letter-spacing:.1px!important;color:var(--cn-ink) !important;text-transform:none!important}
 .insights-sub,.ops-page .ops-sub,.smart-hero-sub{color:var(--cn-primary)!important;font-size:11px!important;line-height:1.65!important;font-weight:650!important;margin-top:8px!important}
+/* Keep dashboard headings clean: explanatory Hindi/English subtitle lines are hidden. */
+.insights-sub,.cnx-sub,.smart-hero-sub,.ops-sub,.cn-page-heading p{display:none!important}
 .filter-box,.ops-page .ops-filters,.ro-col-filters{background:rgba(255,254,251,.88)!important;border:1px solid rgba(123,91,33,.14)!important;border-radius:19px!important;padding:16px!important;box-shadow:none !important}
 .fg .fc,.ops-page .ops-filters .fc{background:var(--cn-panel) !important;border:1px solid rgba(123,91,33,.1)!important;border-radius:14px!important;padding:12px!important;min-height:88px!important;box-shadow:none !important}
 .fl,.ops-page label{color:var(--cn-ink) !important;font-size:8px!important;letter-spacing:1.4px!important;font-weight:650!important;text-transform:uppercase!important}
@@ -11554,6 +11556,12 @@ function toggleDbg(){
 }
 function showTab(t){
   setTimeout(cnxEnableAllCategoryMultiSelects, 0);
+  // The vision status belongs only to SKU Finder.  Never leave its global
+  // loader visible while the user is browsing another dashboard page.
+  const globalLoader = document.getElementById('loader');
+  if (t !== 'finder' && globalLoader && /Scanning AI vision model/i.test(globalLoader.textContent || '')) {
+    globalLoader.style.display = 'none';
+  }
   const tabs = ['matrix','repeat','finder','skudetails','marketplaces'];
   tabs.forEach((x,i)=>{
     const el = document.getElementById('v'+x.charAt(0).toUpperCase()+x.slice(1));
@@ -14999,7 +15007,8 @@ window.finderShowMore = finderShowMore;
 function doVision(){
   if(cnFinderBusy || !imgB64) return;
   cnFinderBusy=true;
-  const L = document.getElementById('loader');
+  // Keep the AI scanning indicator scoped to the SKU Finder page.
+  const L = (currentTab === 'finder') ? document.getElementById('loader') : null;
   if (L) { L.innerHTML = '<div class="spin"></div>Scanning AI vision model…'; L.style.display='block'; }
   const btn = document.getElementById('goBtn'); const imgInput=document.getElementById('imgF'); const drop=document.getElementById('finderDrop');
   if(btn){btn.disabled=true;btn.classList.add('cn-finder-busy');btn.setAttribute('aria-busy','true');btn.title='Image search is already running';btn.textContent='⊘  Searching…';}
@@ -15064,8 +15073,8 @@ function handleBulkFinderPaste(ev){
 }
 function doBulkVision(){
   if (!bulkFinderImgB64) return;
-  const L = document.getElementById('loader');
-  if (L) { L.innerHTML = '<div class="spin"></div>Scanning AI vision model…'; L.style.display='block'; }
+  // Bulk has its own result area; do not show the SKU Finder loader globally.
+  const L = null;
   const btn = document.getElementById('bulkFinderGoBtn'); if (btn) btn.disabled = true;
   const out = document.getElementById('bulkFinderResults'); if (out) out.innerHTML = '';
   const ctrl = new AbortController();
@@ -30312,6 +30321,7 @@ def api_website_returns():
     except Exception as e:
         return jsonify({"error": "Website Returns sheet load failed: " + str(e)[:300]}), 502
 _TARGET_CACHE = {"rows": None, "ts": 0}
+_TARGET_CACHE_TTL = max(0, int(os.environ.get("TARGET_CACHE_TTL_SECONDS", "600") or 600))
 WEBSITE_SP_TARGET_OVERRIDE_MONTH = "2026-08"
 WEBSITE_SP_TARGET_OVERRIDE_VALUE = 30000000.0
 SEPTEMBER_TARGET_OVERRIDE_MONTH = "2026-09"
@@ -30405,7 +30415,7 @@ def _apply_website_sp_target_override(rows):
 
 
 def _fetch_target_rows():
-    if _TARGET_CACHE["rows"] is not None and (time.time() - _TARGET_CACHE["ts"] < 600):
+    if _TARGET_CACHE["rows"] is not None and (time.time() - _TARGET_CACHE["ts"] < _TARGET_CACHE_TTL):
         return _TARGET_CACHE["rows"]
     df = _fetch_csv_fresh(TARGET_URL)
     cols = list(df.columns)
