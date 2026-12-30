@@ -15122,6 +15122,7 @@ function doVision(){
       _finderAll = d.results || [];
       _finderShown = Math.min(FINDER_PAGE, _finderAll.length);
       finderRenderResults();
+      if (d.inventory_loading && out) out.insertAdjacentHTML('afterbegin', '<div class="small-note">SKU matches are ready. Stock and sales details will appear after dashboard data finishes loading.</div>');
     })
     .catch(e => {
       const msg = (e && e.name === 'AbortError')
@@ -33985,7 +33986,9 @@ def _t26_bucket_cached(customer, typ):
         return "Purchase"
     if override == "SOR":
         return "SOR"
-    if _is_qcom_customer(customer):
+    if _is_qcom_customer(customer) and (
+            not _is_consumer_type(typ)
+            or re.search(r"blinkit|instamart|swiggy", str(customer or "").casefold())):
         return "Marketplace"
     if not _is_consumer_type(typ) and _match_channel_keys(customer, _SOR_CHANNEL_KEYS):
         return "SOR"
@@ -37453,9 +37456,11 @@ def search():
             return jsonify({"error": "AI model not loaded — sku_finder.pkl is missing. Set the PKL_URL env var (Google Drive link) or add the pkl file to the repo."}), 500
         image_data = request.json["image"]
         img_bytes  = base64.b64decode(image_data.split(",")[1])
-        if CACHE.get("data") is None and globals().get("_LAUNCHED"):
-            return jsonify({"error": "Dashboard data is still loading after the restart. Try again in a few minutes."}), 503
-        comp       = get_data()[0]
+        # Image recognition uses the separate SKU embedding index. Dashboard
+        # sales aggregation may still be warming after a restart; enrich with
+        # inventory when available and return SKU matches immediately otherwise.
+        cached_data = CACHE.get("data")
+        comp = cached_data[0] if cached_data else []
         _want_more = bool((request.json or {}).get("more"))
         results    = vision_search(img_bytes, comp, top_k=10, more_k=(10 if _want_more else 0))
         if results is not None and _role == "employee":
@@ -37473,7 +37478,7 @@ def search():
                 elif "401" in why or "403" in why:
                     why += " — HF_TOKEN is invalid/expired; generate a new token on huggingface.co."
             return jsonify({"error": ("Embedding failed" + (": " + why if why else ""))[:400]}), 500
-        return jsonify({"results": results})
+        return jsonify({"results": results, "inventory_loading": cached_data is None})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 CLIP_INDEX_FILE = "clip_index.pkl"
@@ -38982,11 +38987,6 @@ def _warmup_and_refresh_loop():
         _wstage("ready", "Ready")
         print("WARMUP: data ready ✔")
         _prewarm_target(force=True)
-        if os.environ.get("EAGER_VISION") == "1":
-            try:
-                init_vision(); _vision_self_test()
-            except Exception as e:
-                print("vision init skipped:", str(e)[:120])
     else:
         print("WARMUP: initial load failed after retries — will keep trying in loop")
     while True:
@@ -39050,6 +39050,13 @@ def _start_background_threads():
         _wstage("idle", "Background warm-up disabled by environment")
         return
     _LAUNCHED = True
+    if os.environ.get("EAGER_VISION") == "1":
+        def _prepare_vision():
+            try:
+                init_vision()
+            except Exception as e:
+                print("vision init skipped:", str(e)[:120])
+        threading.Thread(target=_prepare_vision, daemon=True).start()
     if SPACE_ID:
         threading.Thread(target=_space_keep_awake, daemon=True).start()
     _wstage("starting", "Dashboard server initialized; starting background data loader.")
