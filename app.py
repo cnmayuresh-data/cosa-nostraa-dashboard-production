@@ -5011,12 +5011,56 @@ def _wake_space():
         print("Space wake ping:", type(_e).__name__)
 
 
+def _space_http_embedding(path):
+    """Call the HF Space over Gradio's REST API (needs only requests)."""
+    host = str(SPACE_ID or "").strip().lower().replace("/", "-").replace("_", "-").replace(".", "-")
+    root = "https://%s.hf.space" % host
+    headers = {"Authorization": "Bearer " + HF_TOKEN} if HF_TOKEN else {}
+    last = ""
+    for attempt in range(3):
+        try:
+            r = requests.get(root + "/config", headers=headers, timeout=(15, 60))
+            r.raise_for_status()
+            cfg = r.json()
+            base = root + str(cfg.get("api_prefix") or "").rstrip("/")
+            names = [d.get("api_name") for d in cfg.get("dependencies", []) if isinstance(d.get("api_name"), str)]
+            api = "predict" if "predict" in names or not names else names[0]
+            with open(path, "rb") as f:
+                up = requests.post(base + "/upload", headers=headers, timeout=(15, 90),
+                                   files={"files": ("query.jpg", f, "image/jpeg")})
+            up.raise_for_status()
+            payload = {"data": [{"path": up.json()[0], "meta": {"_type": "gradio.FileData"}}]}
+            call = requests.post(base + "/call/" + api, headers=headers, json=payload, timeout=(15, 60))
+            call.raise_for_status()
+            res = requests.get(base + "/call/%s/%s" % (api, call.json()["event_id"]),
+                               headers=headers, timeout=(15, 180))
+            res.raise_for_status()
+            event = ""
+            for line in res.content.decode("utf-8").splitlines():
+                if line.startswith("event:"):
+                    event = line[6:].strip()
+                elif line.startswith("data:") and event == "error":
+                    raise RuntimeError("Space returned an error: " + line[5:].strip()[:100])
+                elif line.startswith("data:") and event == "complete":
+                    v = np.asarray(json.loads(line[5:])[0], dtype=np.float32).reshape(-1)
+                    if v.shape[0] != 768:
+                        raise RuntimeError("unexpected embedding size %s" % (v.shape,))
+                    _HF_LAST_ERROR["msg"] = ""
+                    return v / (np.linalg.norm(v) + 1e-9)
+            raise RuntimeError("Space sent no result")
+        except Exception as e:
+            last = f"{type(e).__name__}: {str(e)[:140]}"
+            print("Space HTTP embed error:", last)
+            time.sleep(5)
+    _HF_LAST_ERROR["msg"] = last
+    return None
+
+
 def _space_dinov2_embedding(path):
     try:
         from gradio_client import Client, handle_file
-    except Exception as e:
-        _HF_LAST_ERROR["msg"] = "gradio_client is not installed: " + str(e)[:80]
-        return None
+    except Exception:
+        return _space_http_embedding(path)
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutTimeout
     # Free Hugging Face Spaces can need a couple of minutes to cold-start.
     # Keep the request alive long enough for the first real scan to complete.
@@ -8711,6 +8755,7 @@ if(!document.getElementById('lgSubmit').disabled)doLogin()}</script>
         <img id="preview">
       </div>
       <button class="go-btn" id="goBtn" onclick="doVision()" disabled>Scan &amp; Find SKU</button>
+      <div id="finderLoader" style="display:none;text-align:center;padding:22px"><div class="spin"></div>Scanning AI vision model…</div>
     </div>
     <div class="grid" id="gFinder"></div>
     <div id="finderMoreWrap" style="text-align:center;margin:18px 0 28px"></div>
@@ -13089,13 +13134,15 @@ function clearPastedSkus(){
 }
 function loadData(force){
   force = force || false;
+  const background = force === 'bg';
+  let fromSaved = false;
   const refreshTab = force && typeof currentTab !== 'undefined' ? currentTab : 'home';
   if (force) {
     _warmRetries = 0;
     _cnxHomeTargetCache = null;
     _cnxHomeTargetCacheAt = 0;
   }
-  const L = document.getElementById('loader');
+  const L = background ? null : document.getElementById('loader');
   if (!force && master && master.length){
     if (L) L.style.display='none';
     showTab('home');
@@ -13112,9 +13159,10 @@ function loadData(force){
   const ctrl = new AbortController();
   const timeoutMs = force ? 300000 : 120000;
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  fetch('/api/data?force=' + force + '&role=' + encodeURIComponent(LOGIN_ROLE || 'admin'), {headers:{'ngrok-skip-browser-warning':'true'}, signal: ctrl.signal, cache: force ? 'no-store' : 'default'})
+  cnDataResponse('/api/data?force=' + (force === true) + '&role=' + encodeURIComponent(LOGIN_ROLE || 'admin'), {headers:{'ngrok-skip-browser-warning':'true'}, signal: ctrl.signal, cache: force ? 'no-store' : 'default'}, !force && !(master && master.length))
     .then(r => { if (r.status === 401) { cnSessionInvalid('Session expired — sign in again using the public HTTPS link.'); throw new Error('Session expired — please sign in again.'); } return r; })
     .then(r => {
+      fromSaved = !!r.cnSaved;
       if (r.status === 202) {
         clearTimeout(timer);
         _dataLoadBusy = false;
@@ -13125,7 +13173,7 @@ function loadData(force){
           return null;
         }
         if (L) { L.style.display = 'block'; startWarmupPoll(); }
-        setTimeout(() => loadData(false), 2500);
+        setTimeout(() => loadData(background ? 'bg' : false), 2500);
         return null;
       }
       if (!r.ok) return r.json().catch(()=>({})).then(e=>{throw new Error(e.error||('Server returned HTTP '+r.status))});
@@ -13142,9 +13190,7 @@ function loadData(force){
       }
       master = d.inventory || [];
       window.cnDashboardUpdatedAt = d.data_updated_at || '';
-      const sync=document.getElementById('cnSyncStatus');if(sync&&window.cnDashboardUpdatedAt){const when=new Date(window.cnDashboardUpdatedAt);sync.textContent='Updated '+when.toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit'});sync.title='Data as of '+when.toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST';sync.classList.add('cn-sync-ready')}
-      const refreshLabel=document.querySelector('[onclick*="cnxHardRefresh"]');
-      if(refreshLabel&&window.cnDashboardUpdatedAt)refreshLabel.title='Data refreshed: '+new Date(window.cnDashboardUpdatedAt).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST';
+      const sync=document.getElementById('cnSyncStatus');if(sync){sync.textContent='';sync.title='';sync.style.display='none';}
       _liveInvVer = parseInt(d.live_inv_ver) || 0; _liveInvIdx = null;
       _bizEventCache = null;
       _scOrderEventCache = null;
@@ -13224,16 +13270,18 @@ function loadData(force){
       const lsel = document.getElementById('fLaunch'); if (lsel) lsel.innerHTML = lmHtml;
       const fy = document.getElementById('fFY'); if (fy) fy.innerHTML = fyHtml;
       renderMatrixMonthChecks();
-      selectedSkuSet = new Set();
+      if (!background) selectedSkuSet = new Set();
       cnxEnableAllCategoryMultiSelects();
       refreshChecklists();
       if (L) L.style.display = 'none'; stopWarmupPoll();
       _dataLoadBusy = false;
-      showTab(refreshTab || 'home');
+      showTab(background ? (currentTab || 'home') : (refreshTab || 'home'));
+      if (fromSaved) setTimeout(() => loadData('bg'), 300);
     })
     .catch(err => {
       clearTimeout(timer);
       _dataLoadBusy = false;
+      if (background) { console.error('Background refresh failed', err); return; }
       const msg = (err && err.name === 'AbortError')
         ? 'Loading timed out (the dataset is large). The server may still be preparing data.'
         : ('Sync failed: ' + (err && err.message ? err.message : err));
@@ -15028,8 +15076,8 @@ function doVision(){
   if(cnFinderBusy || !imgB64) return;
   cnFinderBusy=true;
   // Keep the AI scanning indicator scoped to the SKU Finder page.
-  const L = (currentTab === 'finder') ? document.getElementById('loader') : null;
-  if (L) { L.innerHTML = '<div class="spin"></div>Scanning AI vision model…'; L.style.display='block'; }
+  const L = document.getElementById('finderLoader');
+  if (L) L.style.display='block';
   const btn = document.getElementById('goBtn'); const imgInput=document.getElementById('imgF'); const drop=document.getElementById('finderDrop');
   if(btn){btn.disabled=true;btn.classList.add('cn-finder-busy');btn.setAttribute('aria-busy','true');btn.title='Image search is already running';btn.textContent='⊘  Searching…';}
   if(imgInput)imgInput.disabled=true;if(drop){drop.setAttribute('aria-disabled','true');drop.classList.add('cn-finder-busy');}
@@ -15121,6 +15169,32 @@ let _loggedIn = false;
 let _warmPoll = null;
 let _warmRetries = 0;
 let _dataLoadBusy = false;
+const CN_CACHE = 'cn-dashboard-data-v1';
+const CN_CACHE_MAX_MS = 24 * 3600 * 1000;
+let _cnCacheTried = false;
+function cnCacheKey(){ return '/__cn_saved_data?role=' + encodeURIComponent(LOGIN_ROLE || 'admin'); }
+async function cnCacheClear(){ try { await caches.delete(CN_CACHE); } catch(e){} }
+async function cnDataResponse(url, options, useSaved){
+  if (useSaved && !_cnCacheTried) {
+    _cnCacheTried = true;
+    try {
+      const hit = await (await caches.open(CN_CACHE)).match(cnCacheKey());
+      if (hit && Date.now() - Number(hit.headers.get('x-cn-saved') || 0) < CN_CACHE_MAX_MS) {
+        const r = new Response(hit.body, {status:200});
+        r.cnSaved = true;
+        return r;
+      }
+    } catch(e){}
+  }
+  const r = await fetch(url, options);
+  if (r.status === 200) {
+    try {
+      const copy = r.clone(), key = cnCacheKey();
+      copy.blob().then(async body => (await caches.open(CN_CACHE)).put(key, new Response(body, {headers:{'x-cn-saved':String(Date.now())}}))).catch(()=>{});
+    } catch(e){}
+  }
+  return r;
+}
 function startWarmupPoll(){
   if (_warmPoll) return;
   _warmPoll = setInterval(async () => {
@@ -15133,7 +15207,7 @@ function startWarmupPoll(){
         L.innerHTML = '<div class="spin"></div>' + escHtml(d.detail || d.stage) + prog;
         window.cnWarmupProgress=(d.detail||d.stage)+prog;
         const homeEmpty=document.querySelector('#homeContent .home-empty');if(homeEmpty&&!d.ready){homeEmpty.textContent=window.cnWarmupProgress;homeEmpty.dataset.cnMessage=window.cnWarmupProgress;}
-        const sync=document.getElementById('cnSyncStatus');if(sync){sync.textContent=d.ready?'Refreshing data…':'Loading data…';sync.title=window.cnWarmupProgress;sync.classList.remove('cn-sync-ready')}
+        const sync=document.getElementById('cnSyncStatus');if(sync){sync.textContent=d.ready?'Refreshing data…':'Loading data…';sync.title=window.cnWarmupProgress;sync.style.display='';sync.classList.remove('cn-sync-ready')}
       }
     } catch(e){}
   }, 2000);
@@ -15175,6 +15249,7 @@ function cnResetSignIn(message=''){
 }
 function cnSessionInvalid(message){
   _dataLoadBusy=false;stopWarmupPoll();
+  cnCacheClear();
   master=[];
   cnResetSignIn(message);
   // Reload the page rather than leave private admin data in another user's DOM.
@@ -15492,6 +15567,7 @@ async function doLogout(){
     _cnSessionExpiryTimer=null;
     _loggedIn=false;
     master=[];
+    await cnCacheClear();
     cnResetSignIn();
     location.reload();
   } catch(e){
@@ -23547,7 +23623,7 @@ function renderPaymentsPlanning(){
     </tr>`;
   const noteHtml = d.error ? `<p style="color:#a33;font-size:.72rem;margin:6px 0">${escHtml(d.error)}</p>` : '';
   host.innerHTML = `
-    <p style="color:var(--cn-mid);font-size:.78rem;margin:6px 0 10px">Period: ${escHtml(d.month_label||'')} &nbsp;•&nbsp; Updated till: ${escHtml(d.today||'')}</p>
+    <p style="color:var(--cn-mid);font-size:.78rem;margin:6px 0 10px">Period: ${escHtml(d.month_label||'')}</p>
     ${noteHtml}
     <table class="ro" style="width:100%;min-width:820px">
       <thead><tr>
@@ -27576,7 +27652,7 @@ function createHeading(view,t){let h=view.querySelector(':scope > .cn-page-headi
 if (['repeat','matrix'].includes(t.key) && !view.querySelector('.cn-dispatch-basis')) { const note=element('p','cn-dispatch-basis','Dispatch-date sales · Undated and future dispatches excluded from sales totals.'); view.querySelector(':scope > .cn-page-heading')?.after(note); }
 const crumb=byId('appBarSub');if(crumb)crumb.textContent=(t.group==='Ungrouped'?'Workspace':t.group)+' / '+t.label;
 updateLiveTag(t);}
-function updateLiveTag(t){const e=byId('cnLiveTag'+t.key);if(!e)return;const type=t.key==='webreturns'?'website-returns':t.key==='weboos'?'website-oos':'live-inventory';const v=stamp[type];e.textContent='LIVE · '+(v?'Updated '+new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',second:'2-digit'}).format(v)+' IST':'Awaiting successful refresh')}
+function updateLiveTag(t){const e=byId('cnLiveTag'+t.key);if(e)e.hidden=true}
 const originalFetch=window.fetch.bind(window);window.fetch=function(...args){return originalFetch(...args).then(response=>{try{const path=new URL(typeof args[0]==='string'?args[0]:args[0].url,location.href).pathname;for(const key of ['website-returns','website-oos','live-inventory'])if(response.ok&&path==='/api/'+key){stamp[key]=new Date();updateLiveTag(activeMeta())}}catch(e){}return response})}
 function installActions(view,t){const head=view.querySelector(':scope > .cn-page-heading .cn-page-actions');if(!head||head.dataset.actions)return;head.dataset.actions='1';const orig=Array.from(view.querySelectorAll('button[onclick]')).filter(b=>!b.closest('.cn-page-heading,.cn-filter-drawer,table')&&/export|download|refresh|print/i.test(b.textContent.trim()));orig.slice(0,4).forEach(b=>{const cl=btn(b.textContent.trim(),()=>b.click());head.append(cl)})}
 function rowsOf(table){return Array.from(table.tBodies||[]).flatMap(b=>Array.from(b.rows)).filter(r=>r.cells.length&&!r.hidden&&r.style.display!=='none'&&!(r.cells.length===1&&r.cells[0].colSpan>1))}
