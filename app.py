@@ -3064,7 +3064,9 @@ def _free_dataframes():
         pass
 
 
-SNAPSHOT_FILE = os.environ.get("SNAPSHOT_FILE") or "cn_data_snapshot_v5.pkl"
+SNAPSHOT_FILE = os.environ.get("SNAPSHOT_FILE") or (
+    "/data/cn_data_snapshot_v5.pkl" if os.path.isdir("/data") else "cn_data_snapshot_v5.pkl"
+)
 _SNAPSHOT_SCHEMA_VERSION = 5
 SNAPSHOT_MAX_AGE = float(os.environ.get("SNAPSHOT_MAX_AGE_HOURS", "24") or 24) * 3600
 
@@ -5050,7 +5052,7 @@ def _space_http_embedding(path, budget=170):
             cfg = r.json()
             base = root + str(cfg.get("api_prefix") or "").rstrip("/")
             names = [d.get("api_name") for d in cfg.get("dependencies", []) if isinstance(d.get("api_name"), str)]
-            api = "predict" if "predict" in names or not names else names[0]
+            api = "embed" if "embed" in names else ("predict" if "predict" in names else next((n for n in names if n not in ("js_fn", "lambda") and not n.startswith("js_fn")), "predict"))
             step = "uploading the image"
             with open(path, "rb") as f:
                 up = requests.post(base + "/upload", headers=headers, timeout=left(60),
@@ -5126,7 +5128,7 @@ def _space_dinov2_embedding(path):
             out = None
             def _predict(call_kw):
                 return cli.predict(handle_file(path), **call_kw)
-            for call_kw in ({"api_name": "/predict"}, {}, {"fn_index": 0}):
+            for call_kw in ({"api_name": "/embed"}, {"api_name": "/predict"}):
                 try:
                     with ThreadPoolExecutor(max_workers=1) as ex:
                         fut = ex.submit(_predict, call_kw)
@@ -7457,6 +7459,11 @@ table.ro tbody tr:hover td,.ops-page table.ops-table tbody tr:hover td{backgroun
 .insights-sub,.ops-page .ops-sub,.smart-hero-sub{color:var(--cn-primary)!important;font-size:11px!important;line-height:1.65!important;font-weight:650!important;margin-top:8px!important}
 /* Keep dashboard headings clean: explanatory Hindi/English subtitle lines are hidden. */
 .insights-sub,.cnx-sub,.smart-hero-sub,.ops-sub,.cn-page-heading p{display:none!important}
+#vTarget .insights-head{overflow:visible!important}
+#vTarget .insight-toolbar-actions{display:flex!important;gap:8px!important;flex-wrap:wrap!important;justify-content:flex-end!important;max-width:100%!important}
+#vTarget .insight-toolbar-actions .go-btn{white-space:nowrap!important;flex:0 0 auto!important;letter-spacing:0!important}
+#vTarget .ro-table-wrap table td{white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important;min-width:110px!important}
+#vTarget .ro-table-wrap table td:first-child{min-width:145px!important}
 .filter-box,.ops-page .ops-filters,.ro-col-filters{background:rgba(255,254,251,.88)!important;border:1px solid rgba(123,91,33,.14)!important;border-radius:19px!important;padding:16px!important;box-shadow:none !important}
 .fg .fc,.ops-page .ops-filters .fc{background:var(--cn-panel) !important;border:1px solid rgba(123,91,33,.1)!important;border-radius:14px!important;padding:12px!important;min-height:88px!important;box-shadow:none !important}
 .fl,.ops-page label{color:var(--cn-ink) !important;font-size:8px!important;letter-spacing:1.4px!important;font-weight:650!important;text-transform:uppercase!important}
@@ -30965,7 +30972,7 @@ def _t26_actuals_by_month(rows):
             continue
         b = _t26_bucket(e.get("raw_customer") or e.get("customer"), e.get("raw_type") or e.get("type"))
         slot = by.setdefault(mk, {}).setdefault(b, {"rev": 0.0, "qty": 0.0})
-        slot["rev"] += float(e.get("sp") or 0)
+        slot["rev"] += float(e.get("rev") or 0)
         slot["qty"] += float(e.get("qty") or 0)
     _T26_ACT_CACHE["by_month"] = by
     _T26_ACT_CACHE["stamp"] = stamp
@@ -33973,6 +33980,15 @@ def _is_qcom_customer(customer):
 
 @lru_cache(maxsize=100000)
 def _t26_bucket_cached(customer, typ):
+    override = _split_vendor_override(customer, typ)
+    if override == "Purchase":
+        return "Purchase"
+    if override == "SOR":
+        return "SOR"
+    if _is_qcom_customer(customer):
+        return "Marketplace"
+    if not _is_consumer_type(typ) and _match_channel_keys(customer, _SOR_CHANNEL_KEYS):
+        return "SOR"
     key = re.sub(r"[^a-z0-9]", "", str(typ or "").casefold())
     if key in _T26_TYPE_BUCKETS:
         return _T26_TYPE_BUCKETS[key]
@@ -33980,6 +33996,19 @@ def _t26_bucket_cached(customer, typ):
         return "Purchase"
     if key in ("sor", "sis"):
         return "SOR"
+    if _is_amazon_fba_value(customer, typ):
+        return "Marketplace"
+    text = str(customer or "").casefold()
+    compact = re.sub(r"[^a-z0-9]", "", text)
+    words = set(re.findall(r"[a-z0-9]+", text))
+    marketplace_keys = ("amazon", "flipkart", "myntra", "nykaa", "tata", "tatacliq",
+                        "ajio", "blinkit", "instamart", "zepto", "swiggy",
+                        "bigbasket", "fnp", "ferns", "quickcommerce")
+    if any(k in compact for k in marketplace_keys):
+        return "Marketplace"
+    for label, keys in _T26_CUSTOMER_KEYS:
+        if any((k in words) if len(k) <= 4 else (k in compact) for k in keys):
+            return "SOR" if label.startswith("SOR") else "Marketplace"
     if (_is_marketplace_type(typ) or _is_qcom_customer(customer)
             or _is_amazon_fba_value(customer, typ) or calc_channel(customer, typ) == "Ecom"):
         return "Marketplace"
