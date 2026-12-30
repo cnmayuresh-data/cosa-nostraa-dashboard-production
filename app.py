@@ -1818,14 +1818,13 @@ def calc_channel(customer, typ):
     t = str(typ or "").strip().lower()
     if _is_amazon_fba_value(customer, typ):
         return "Ecom"
-    if t in ("sor", "sis"): return "SOR"
-    if t in ("purchase", "b2b"): return "B2B"
-    if t == "website": return "D2C"
-    if t == "store": return "Store"
     if any(tok in c for tok in _ECOM_TOKENS):
         return "Ecom"
+    if t in ("sor", "sis"): return "SOR"
     if _is_marketplace_type(t): return "Ecom"
+    if t == "website":    return "D2C"
     if t == "online":     return "Bulk"
+    if t == "purchase":   return "B2B"
     if t == "exhibition": return "Exhibition"
     if t == "bulk":       return "Bulk"
     return str(typ or "").strip() or "Other"
@@ -31023,7 +31022,8 @@ def _t26_actuals_by_month(rows):
         mk = d[:7]
         if mk not in months:
             continue
-        b = _t26_bucket(e.get("raw_customer") or e.get("customer"), e.get("raw_type") or e.get("type"))
+        b = _t26_month_bucket(mk, e.get("raw_customer") or e.get("customer"),
+                              e.get("raw_type") or e.get("type"))
         slot = by.setdefault(mk, {}).setdefault(b, {"rev": 0.0, "qty": 0.0})
         slot["rev"] += float(e.get("rev") or 0)
         slot["qty"] += float(e.get("qty") or 0)
@@ -33894,12 +33894,33 @@ _TARGET_26_27_MONTHS = (
 )
 _TARGET_26_27 = (
     ('Purchase', 'B2B', (2000000,2500000,2000000,4500000,4500000,4500000,5500000,6500000,5000000,6000000,3600000,4500000)),
-    ('Exhibition', 'B2C', (0,0,0,0,1500000,1500000,0,0,0,2500000,0,0)),
-    ('ECom', 'Marketplace', (2100000,2100000,2800000,2450000,2450000,2400000,3900000,4000000,4400000,4900000,4400000,4200000)),
+    ('Exhibition', 'B2C', (0,0,0,0,1500000,1500000,0,0,2500000,0,0,0)),
+    ('ECom', 'Marketplace', (2100000,2100000,2800000,2450000,2450000,2400000,0,0,0,0,0,0)),
+    ('ECom', 'Amazon', (0,0,0,0,0,0,1200000,1200000,1500000,3000000,3000000,2000000)),
+    ('ECom', 'Flipkart', (0,0,0,0,0,0,500000,500000,400000,400000,300000,100000)),
+    ('ECom', 'Myntra', (0,0,0,0,0,0,1000000,1000000,1100000,1500000,1500000,800000)),
+    ('ECom', 'Nykaa', (0,0,0,0,0,0,400000,500000,400000,300000,300000,300000)),
+    ('ECom', 'Tata', (0,0,0,0,0,0,100000,100000,100000,100000,100000,100000)),
+    ('ECom', 'AJIO', (0,0,0,0,0,0,200000,200000,200000,100000,100000,100000)),
+    ('ECom', 'Qcom', (0,0,0,0,0,0,500000,500000,400000,300000,200000,200000)),
+    ('ECom', 'Other ECom', (0,0,0,0,0,0,0,0,0,0,0,0)),
     ('Website', 'D2C', (6000000,6000000,7000000,6000000,10000000,7500000,14000000,13500000,6950000,9100000,10900000,6621000)),
     ('Store', 'Store', (0,0,0,2000000,2500000,2500000,4000000,4000000,3500000,4000000,4000000,4000000)),
     ('Bulk', 'Bulk', (500000,500000,500000,1500000,1500000,1500000,4500000,4500000,3500000,3500000,3500000,2300000)),
-    ('SOR', 'SOR', (0,0,0,500000,1000000,1000000,600000,905000,935000,1005000,805000,795000)),
+    ('SOR', 'SOR', (0,0,0,500000,1000000,1000000,0,0,0,0,0,0)),
+    ('SOR', 'PSL Retail', (0,0,0,0,0,0,190000,190000,195000,250000,250000,250000)),
+    ('SOR', 'Aza Fashions', (0,0,0,0,0,0,30000,25000,50000,50000,50000,50000)),
+    ('SOR', 'Parkash Sons', (0,0,0,0,0,0,20000,20000,20000,35000,35000,35000)),
+    ('SOR', 'Madhuram Apparels', (0,0,0,0,0,0,0,0,0,0,0,0)),
+    ('SOR', 'Aditya Birla Fashion', (0,0,0,0,0,0,30000,35000,35000,35000,35000,30000)),
+    ('SOR', 'Join Commerce', (0,0,0,0,0,0,30000,35000,35000,35000,35000,30000)),
+    ('SOR', 'Mirraw', (0,0,0,0,0,0,0,0,0,0,0,0)),
+    ('SOR', 'Kalki Fashion', (0,0,0,0,0,0,150000,300000,300000,300000,200000,200000)),
+    ('SOR', 'N M Fashion Designs', (0,0,0,0,0,0,150000,300000,300000,300000,200000,200000)),
+    ('SOR', 'SV Fashions', (0,0,0,0,0,0,25000,25000,25000,25000,25000,25000)),
+    ('SOR', 'Taj Trade and Transport', (0,0,0,0,0,0,0,0,0,0,0,0)),
+    ('SOR', 'Mohanlal Sons', (0,0,0,0,0,0,0,0,0,0,0,0)),
+    ('SOR', 'Ganpati Textiles', (0,0,0,0,0,0,0,0,0,0,0,0)),
 )
 _T26_LABEL_WEBSITE = "Website (DTC)"
 _T26_LABEL_OTHERS  = "Others (Unmapped)"
@@ -33911,7 +33932,7 @@ def _t26_label(typ, channel):
     tl = typ.casefold()
     if tl == "website":  return _T26_LABEL_WEBSITE
     if tl in ("purchase", "exhibition", "store", "bulk"): return typ.title()
-    if tl in ("sor", "sis"): return "SOR"
+    if tl in ("sor", "sis"): return "SOR" if channel == "SOR" else "SOR - " + channel
     return channel
 _T26_CUSTOMER_KEYS = []
 for _t, _ch, _v in _TARGET_26_27:
@@ -33927,8 +33948,7 @@ for _t, _ch, _v in _TARGET_26_27:
     _T26_CUSTOMER_KEYS.append((_t26_label(_t, _ch), _k))
 _T26_ROW_ORDER = [_t26_label(_t, _ch) for _t, _ch, _v in _TARGET_26_27]
 _T26_TYPE_BUCKETS = {"website": _T26_LABEL_WEBSITE, "online": "Bulk", "d2c": _T26_LABEL_WEBSITE,
-                     "purchase": "Purchase", "exhibition": "Exhibition", "store": "Store", "bulk": "Bulk",
-                     "marketplace": "Marketplace", "ecom": "Marketplace", "ecommerce": "Marketplace"}
+                     "purchase": "Purchase", "exhibition": "Exhibition", "store": "Store", "bulk": "Bulk"}
 _T26_MARKETPLACE_TYPES = {"marketplace", "sor", "sis", "ecom", "ecommerce", "regular", "other", "unknown", ""}
 _T26_STAKEHOLDER_BY_TYPE = {"SOR": "Sakshi", "Marketplace": "Mahesh", "ECom": "Mahesh", "Website": "Kiran",
                             "Purchase": "Uma", "Exhibition": "Naman", "Store": "Ravikant", "Bulk": "Sparsh"}
@@ -34006,12 +34026,16 @@ def _apply_target_26_27_rows(rows):
     for i, mk in enumerate(_TARGET_26_27_MONTHS):
         label = datetime(int(mk[:4]), int(mk[5:7]), 1).strftime("%b %Y")
         for t, ch, vals in _TARGET_26_27:
+            if i < 6 and (t == "ECom" and ch != "Marketplace" or t == "SOR" and ch != "SOR"):
+                continue
+            if i >= 6 and ch in ("Marketplace", "SOR"):
+                continue
             _lab = _t26_label(t, ch)
             kept.append({
                 "month": mk, "month_label": label,
                 "stakeholder": _T26_STAKEHOLDER_BY_TYPE.get(t, t),
                 "channel": _lab,
-                "qty_target": 0.0, "sp_target": float(vals[i] or 0),
+                "qty_target": _t26_qty_from_sp(_lab, float(vals[i] or 0)), "sp_target": float(vals[i] or 0),
             })
     return kept
 from functools import lru_cache
@@ -34019,6 +34043,16 @@ from functools import lru_cache
 
 def _t26_bucket(customer, typ):
     return _t26_bucket_cached(str(customer or ""), str(typ or ""))
+
+
+def _t26_month_bucket(month, customer, typ):
+    bucket = _t26_bucket(customer, typ)
+    if month < "2026-10":
+        if bucket in ("Amazon", "Flipkart", "Myntra", "Nykaa", "Tata", "AJIO", "Qcom", "Other ECom"):
+            return "Marketplace"
+        if bucket.startswith("SOR - "):
+            return "SOR"
+    return bucket
 _QCOM_CUSTOMER_KEYS = dict(_ECOM_CHANNEL_KEYS).get("Qcom", ())
 
 
@@ -34037,38 +34071,36 @@ def _t26_bucket_cached(customer, typ):
     if override == "Purchase":
         return "Purchase"
     if override == "SOR":
-        return "SOR"
+        sor = _match_channel_keys(customer, _SOR_CHANNEL_KEYS)
+        if sor:
+            return "SOR - " + sor
     if _is_qcom_customer(customer) and (
             not _is_consumer_type(typ)
             or re.search(r"blinkit|instamart|swiggy", str(customer or "").casefold())):
-        return "Marketplace"
-    if not _is_consumer_type(typ) and _match_channel_keys(customer, _SOR_CHANNEL_KEYS):
-        return "SOR"
+        return "Qcom"
+    if not _is_consumer_type(typ):
+        sor = _match_channel_keys(customer, _SOR_CHANNEL_KEYS)
+        if sor:
+            return "SOR - " + sor
     key = re.sub(r"[^a-z0-9]", "", str(typ or "").casefold())
     if key in _T26_TYPE_BUCKETS:
         return _T26_TYPE_BUCKETS[key]
     if key == "b2b":
         return "Purchase"
-    if key in ("sor", "sis"):
-        return "SOR"
     if _is_amazon_fba_value(customer, typ):
-        return "Marketplace"
+        return "Amazon"
     text = str(customer or "").casefold()
     compact = re.sub(r"[^a-z0-9]", "", text)
     words = set(re.findall(r"[a-z0-9]+", text))
     marketplace_keys = ("amazon", "flipkart", "myntra", "nykaa", "tata", "tatacliq",
                         "ajio", "blinkit", "instamart", "zepto", "swiggy",
                         "bigbasket", "fnp", "ferns", "quickcommerce")
-    if any(k in compact for k in marketplace_keys):
-        return "Marketplace"
     for label, keys in _T26_CUSTOMER_KEYS:
         if any((k in words) if len(k) <= 4 else (k in compact) for k in keys):
-            return "SOR" if label.startswith("SOR") else "Marketplace"
+            return label
     if (_is_marketplace_type(typ) or _is_qcom_customer(customer)
             or _is_amazon_fba_value(customer, typ) or calc_channel(customer, typ) == "Ecom"):
-        return "Marketplace"
-    if _match_channel_keys(customer, _SOR_CHANNEL_KEYS):
-        return "SOR"
+        return "Other ECom"
     return _T26_LABEL_OTHERS
 
 
@@ -34079,7 +34111,7 @@ def _t26_targets_for_month(month_key, old_targets):
         for t, ch, vals in _TARGET_26_27:
             lab = _t26_label(t, ch)
             sp, qt = out.get(lab, (0.0, 0.0))
-            out[lab] = (sp + float(vals[i] or 0), qt)
+            out[lab] = (sp + float(vals[i] or 0), qt + _t26_qty_from_sp(lab, float(vals[i] or 0)))
         return out
     for t in old_targets or []:
         if t.get("month") != month_key:
@@ -34162,7 +34194,8 @@ def _build_daily_revenue_glimpse_uncached(src_rows, targets, month=""):
                 and not (lm_start_iso <= d <= lm_end_iso):
             continue
         rev = float(e.get("rev") or 0)
-        b = _t26_bucket(e.get("raw_customer") or e.get("customer"), e.get("raw_type") or e.get("type"))
+        b = _t26_month_bucket(d[:7], e.get("raw_customer") or e.get("customer"),
+                              e.get("raw_type") or e.get("type"))
         slot = buckets.get(b) or buckets[_T26_LABEL_OTHERS]
         qty = float(e.get("qty") or 0)
         if fy_start_iso <= d <= today_iso:
@@ -36229,7 +36262,7 @@ def _build_at_risk(gap_days=60, min_orders=2, force=False):
             "last_order": last.strftime("%d-%b-%Y"),
             "days_since": gap,
             "avg_gap_days": avg_gap,
-            "total_qty": round(c["qty"], 4),
+            "total_qty": int(round(c["qty"])),
             "total_rev": round(c["rev"], 2),
             "type": c["type"],
             "first_order": dts[0].strftime("%d-%b-%Y"),
@@ -36306,13 +36339,13 @@ def _build_taxon_details(d1="", d2="", types=None):
     for tax, a in agg.items():
         rows.append({
             "taxon": tax,
-            "net_revenue": round(a["rev"], 4),
-            "final_qty": round(a["qty"], 4),
+            "net_revenue": round(a["rev"], 0),
+            "final_qty": int(round(a["qty"])),
             "sku_count": len(a["skus"]),
         })
     rows.sort(key=lambda x: x["net_revenue"], reverse=True)
-    total_rev = round(sum(r["net_revenue"] for r in rows), 4)
-    total_qty = round(sum(r["final_qty"] for r in rows), 4)
+    total_rev = round(sum(r["net_revenue"] for r in rows), 0)
+    total_qty = int(round(sum(r["final_qty"] for r in rows)))
     agg.clear()
     _gc.collect(); _malloc_trim()
     return {"rows": rows, "total_rev": total_rev, "total_qty": total_qty}
