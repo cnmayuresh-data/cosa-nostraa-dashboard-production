@@ -5018,9 +5018,11 @@ def _space_dinov2_embedding(path):
         _HF_LAST_ERROR["msg"] = "gradio_client is not installed: " + str(e)[:80]
         return None
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutTimeout
-    CONNECT_TIMEOUT = 40
-    PREDICT_TIMEOUT  = 55
-    _deadline = time.time() + 105
+    # Free Hugging Face Spaces can need a couple of minutes to cold-start.
+    # Keep the request alive long enough for the first real scan to complete.
+    CONNECT_TIMEOUT = 90
+    PREDICT_TIMEOUT  = 120
+    _deadline = time.time() + 240
     last = ""
     for attempt in range(3):
         if attempt and time.time() > _deadline - 20:
@@ -15016,7 +15018,7 @@ function doVision(){
   const out = document.getElementById('gFinder'); if (out) out.innerHTML = '';
   _finderAll = []; _finderShown = 0; finderUpdateMoreBtn();
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 75000);
+  const timer = setTimeout(() => ctrl.abort(), 240000);
   fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image:imgB64, more:true}), signal: ctrl.signal})
     .then(r => r.json())
     .then(d => {
@@ -15078,7 +15080,7 @@ function doBulkVision(){
   const btn = document.getElementById('bulkFinderGoBtn'); if (btn) btn.disabled = true;
   const out = document.getElementById('bulkFinderResults'); if (out) out.innerHTML = '';
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 75000);
+  const timer = setTimeout(() => ctrl.abort(), 240000);
   fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image:bulkFinderImgB64}), signal: ctrl.signal})
     .then(r => r.json())
     .then(d => {
