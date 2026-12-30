@@ -15122,7 +15122,7 @@ function doVision(){
       _finderAll = d.results || [];
       _finderShown = Math.min(FINDER_PAGE, _finderAll.length);
       finderRenderResults();
-      if (d.inventory_loading && out) out.insertAdjacentHTML('afterbegin', '<div class="small-note">SKU matches are ready. Stock and sales details will appear after dashboard data finishes loading.</div>');
+      if (d.inventory_loading && out) out.insertAdjacentHTML('afterbegin', '<div class="small-note">Sales history is still loading. Images, MRP, stock and WIP come from the product database.</div>');
     })
     .catch(e => {
       const msg = (e && e.name === 'AbortError')
@@ -37441,6 +37441,72 @@ def api_debug():
     return jsonify(CACHE.get("debug", {}))
 
 
+def _enrich_vision_results_from_supabase(results):
+    """Fill cold-start finder cards without waiting for the full sales build."""
+    from urllib.parse import quote
+    def sku_key(value):
+        label = str(value or "").strip().upper()
+        match = re.match(r"^[A-Z0-9]+(?:[-_][A-Z0-9]+)*", label)
+        return match.group(0) if match else base_sku(label)
+    keys = list(dict.fromkeys(
+        sku_key(item.get("sku"))
+        for item in results if item.get("sku")
+    ))
+    if not keys:
+        return
+    try:
+        query = """
+        with p as (
+            select distinct on (upper(trim(sku::text)))
+                upper(trim(sku::text)) as sku, image_link, taxon, plating,
+                mrp, product_name
+            from cosa.product_master
+            where upper(trim(sku::text)) = any(%s::text[])
+            order by upper(trim(sku::text)), s_no desc nulls last
+        ), i as (
+            select distinct on (upper(trim(sku_no::text)))
+                upper(trim(sku_no::text)) as sku, inv_stock,
+                blocked_stock, wip_inventory
+            from cosa.inventory_master
+            where upper(trim(sku_no::text)) = any(%s::text[])
+            order by upper(trim(sku_no::text)), synced_at desc nulls last
+        )
+        select coalesce(p.sku, i.sku), p.image_link, p.taxon, p.plating,
+               p.mrp, p.product_name, i.inv_stock, i.blocked_stock,
+               i.wip_inventory
+        from p full join i using (sku)
+        """
+        with _supabase_connect() as db:
+            db.execute("set transaction read only")
+            db.execute("set local statement_timeout='25s'")
+            rows = db.execute(query, (keys, keys)).fetchall()
+        found = {str(r[0]).upper(): r for r in rows}
+        for item in results:
+            sku = sku_key(item.get("sku"))
+            row = found.get(sku)
+            if not row:
+                continue
+            cold = item.get("status") == "No Record"
+            image_url = _normalize_inventory_image_url(row[1])
+            if image_url and not item.get("image_url"):
+                _PRODUCT_IMAGE_URL_BY_SKU[sku] = image_url
+                _PRODUCT_IMAGE_KNOWN_URLS.add(image_url)
+                item["image_url"] = "/api/product-image/" + quote(sku, safe="")
+            if not cold:
+                continue
+            item["taxon"] = str(row[2] or "General")
+            item["plating"] = str(row[3] or "N/A")
+            item["mrp"] = float(row[4] or 0)
+            item["sku_name"] = str(row[5] or "")
+            item["inv_stock"] = float(row[6] or 0)
+            item["blocked_qty"] = float(row[7] or 0)
+            item["inv_wip"] = float(row[8] or 0)
+            item["total_inv"] = item["inv_stock"] + item["inv_wip"]
+            item["status"] = "Stock available" if item["inv_stock"] > 0 else "Out of stock"
+    except Exception as exc:
+        print("Finder product enrichment failed:", str(exc)[:180], flush=True)
+
+
 @app.route("/search", methods=["POST"])
 def search():
     _role = session.get("role")
@@ -37463,6 +37529,8 @@ def search():
         comp = cached_data[0] if cached_data else []
         _want_more = bool((request.json or {}).get("more"))
         results    = vision_search(img_bytes, comp, top_k=10, more_k=(10 if _want_more else 0))
+        if results is not None:
+            _enrich_vision_results_from_supabase(results)
         if results is not None and _role == "employee":
             results, _ = _employee_view(results, {})
         if results is None:
