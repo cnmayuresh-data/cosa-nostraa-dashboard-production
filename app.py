@@ -4952,7 +4952,16 @@ def _live_inv_changes_since(since, role="admin"):
 EMBED_MODE = "none"
 
 
+_VISION_INIT_LOCK = threading.Lock()
+
+
 def init_vision():
+    with _VISION_INIT_LOCK:
+        if not AI_READY:
+            _init_vision_locked()
+
+
+def _init_vision_locked():
     global AI_READY, db_data, processor, dino_model, client, EMBED_MODE
     if GEMINI_KEY and GENAI_AVAILABLE:
         try:
@@ -5115,8 +5124,10 @@ def _space_dinov2_embedding(path):
                         except TypeError:
                             continue
                     return Client(SPACE_ID)
-                with ThreadPoolExecutor(max_workers=1) as ex:
-                    fut = ex.submit(_connect)
+                ex = ThreadPoolExecutor(max_workers=1)
+                fut = ex.submit(_connect)
+                ex.shutdown(wait=False)
+                if True:
                     try:
                         cli = fut.result(timeout=CONNECT_TIMEOUT)
                     except _FutTimeout:
@@ -5130,8 +5141,10 @@ def _space_dinov2_embedding(path):
                 return cli.predict(handle_file(path), **call_kw)
             for call_kw in ({"api_name": "/embed"}, {"api_name": "/predict"}):
                 try:
-                    with ThreadPoolExecutor(max_workers=1) as ex:
-                        fut = ex.submit(_predict, call_kw)
+                    ex = ThreadPoolExecutor(max_workers=1)
+                    fut = ex.submit(_predict, call_kw)
+                    ex.shutdown(wait=False)
+                    if True:
                         try:
                             out = fut.result(timeout=PREDICT_TIMEOUT)
                         except _FutTimeout:
@@ -5202,27 +5215,31 @@ def _hf_dinov2_embedding(path):
     return None
 
 
+def _prepare_query_image(path):
+    """Same preparation as the old dashboard, in a file private to this request."""
+    img = Image.open(path).convert("RGB")
+    img.thumbnail((512, 512))
+    fd, small = tempfile.mkstemp(suffix=".jpg", prefix="q_small_")
+    os.close(fd)
+    img.save(small, format="JPEG", quality=88)
+    return small
+
+
 def get_embedding(path):
-    if EMBED_MODE == "space":
+    if EMBED_MODE in ("space", "hf"):
+        small = None
         try:
-            img = Image.open(path).convert("RGB")
-            img.thumbnail((512, 512))
-            small = os.path.join(tempfile.gettempdir(), "_q_small.jpg")
-            img.save(small, format="JPEG", quality=88)
-            return _space_dinov2_embedding(small)
-        except Exception as e:
-            print("space embed prep failed:", e)
-            return None
-    if EMBED_MODE == "hf":
-        try:
-            img = Image.open(path).convert("RGB")
-            img.thumbnail((512, 512))
-            small = os.path.join(tempfile.gettempdir(), "_q_small.jpg")
-            img.save(small, format="JPEG", quality=88)
+            small = _prepare_query_image(path)
+            if EMBED_MODE == "space":
+                return _space_dinov2_embedding(small)
             return _hf_dinov2_embedding(small)
         except Exception as e:
-            print("hf embed prep failed:", e)
+            print(EMBED_MODE, "embed prep failed:", e)
             return None
+        finally:
+            if small:
+                try: os.remove(small)
+                except OSError: pass
     try:
         img    = Image.open(path).convert("RGB")
         inputs = processor(images=img, return_tensors="pt")
@@ -5233,33 +5250,39 @@ def get_embedding(path):
     except Exception: return None
 
 
-def vision_search(img_bytes, inventory, top_k=10, more_k=0):
-    if not AI_READY or db_data is None: return None
-    _fd, tmp = tempfile.mkstemp(suffix=".jpg", prefix="query_")
+_QUERY_CACHE = {}
+_QUERY_CACHE_LOCK = threading.Lock()
+
+
+def _query_embedding(img_bytes):
+    key = hashlib.sha1(img_bytes).hexdigest()
+    with _QUERY_CACHE_LOCK:
+        if key in _QUERY_CACHE:
+            return _QUERY_CACHE[key]
+    fd, tmp = tempfile.mkstemp(suffix=".jpg", prefix="query_")
     try:
-        with os.fdopen(_fd, "wb") as f: f.write(img_bytes)
+        with os.fdopen(fd, "wb") as f: f.write(img_bytes)
         q = get_embedding(tmp)
     finally:
         try: os.remove(tmp)
         except OSError: pass
+    if q is not None:
+        with _QUERY_CACHE_LOCK:
+            if len(_QUERY_CACHE) >= 64:
+                _QUERY_CACHE.pop(next(iter(_QUERY_CACHE)), None)
+            _QUERY_CACHE[key] = q
+    return q
+
+
+def vision_search(img_bytes, inventory, top_k=10, more_k=0):
+    if not AI_READY or db_data is None: return None
+    q = _query_embedding(img_bytes)
     if q is None: return None
     sims   = db_data["embeddings"] @ q
     order  = np.argsort(sims)[::-1]
     top    = order[:top_k]
     top_skus   = [db_data["skus"][i] for i in top]
     top_scores = [float(sims[i]) for i in top]
-    if top_scores and top_scores[0] < 0.92 and client is not None:
-        try:
-            cands = "\n".join(f"{i+1}. {s}" for i,s in enumerate(top_skus[:5]))
-            resp  = client.models.generate_content(
-                model="gemini-2.0-flash",
-                contents=[
-                    types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
-                    types.Part.from_text(text=f"Match this product image to the most likely SKU. Candidates:\n{cands}\nReply ONLY the SKU code.")
-                ],
-            )
-            top_skus[0] = resp.text.strip()
-        except Exception: pass
     if more_k and more_k > 0:
         _seen = {str(x).upper() for x in top_skus}
         _added = 0
@@ -15009,6 +15032,26 @@ function exportRO(fmtType, pushPassword){
   downloadTable(headers, data, hasTicks ? 'repeat_orders_selected' : 'repeat_orders_filtered', fmtType, {dropCols:['7D Sale','15D Sale','30D Sale'], dateCols:{'Launch Date':'dd\\-mm\\-yyyy'}});
 }
 let cnFinderBusy = false;
+function cnShrinkImage(dataUrl){
+  if (String(dataUrl).length < 2000000) return Promise.resolve(dataUrl);
+  return new Promise(resolve => {
+    const im = new Image();
+    im.onload = () => {
+      try {
+        const k = Math.min(1, 768 / Math.max(im.naturalWidth, im.naturalHeight));
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(im.naturalWidth * k));
+        c.height = Math.max(1, Math.round(im.naturalHeight * k));
+        const x = c.getContext('2d');
+        x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+        x.drawImage(im, 0, 0, c.width, c.height);
+        resolve(c.toDataURL('image/jpeg', 0.92));
+      } catch(e) { resolve(dataUrl); }
+    };
+    im.onerror = () => resolve(dataUrl);
+    im.src = dataUrl;
+  });
+}
 function setFinderImage(dataUrl){
   if(cnFinderBusy)return;
   imgB64 = dataUrl;
@@ -15115,7 +15158,8 @@ function doVision(){
   _finderAll = []; _finderShown = 0; finderUpdateMoreBtn();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 240000);
-  fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image:imgB64, more:true}), signal: ctrl.signal})
+  cnShrinkImage(imgB64)
+    .then(small => fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image:small, more:true}), signal: ctrl.signal}))
     .then(r => r.json())
     .then(d => {
       if (d.error) throw new Error(d.error);
@@ -15178,7 +15222,8 @@ function doBulkVision(){
   const out = document.getElementById('bulkFinderResults'); if (out) out.innerHTML = '';
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 240000);
-  fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image:bulkFinderImgB64}), signal: ctrl.signal})
+  cnShrinkImage(bulkFinderImgB64)
+    .then(small => fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image:small}), signal: ctrl.signal}))
     .then(r => r.json())
     .then(d => {
       if (d.error) throw new Error(d.error);
@@ -28176,7 +28221,7 @@ def home():
     else:
         resp = app.response_class(HTML, mimetype="text/html")
     resp.set_etag(_html_etag)
-    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Cache-Control"] = "private, no-cache"
     resp.headers["Vary"] = "Accept-Encoding"
     return resp
 REV_ITEM_KEYS = ("total_net_revenue", "rev_yesterday", "rev_month", "rev_fy", "rev_prev_fy",
@@ -37529,7 +37574,7 @@ def search():
         comp = cached_data[0] if cached_data else []
         _want_more = bool((request.json or {}).get("more"))
         results    = vision_search(img_bytes, comp, top_k=10, more_k=(10 if _want_more else 0))
-        if results is not None:
+        if results and any(r.get("status") == "No Record" or not r.get("image_url") for r in results):
             _enrich_vision_results_from_supabase(results)
         if results is not None and _role == "employee":
             results, _ = _employee_view(results, {})
@@ -39118,7 +39163,7 @@ def _start_background_threads():
         _wstage("idle", "Background warm-up disabled by environment")
         return
     _LAUNCHED = True
-    if os.environ.get("EAGER_VISION") == "1":
+    if os.environ.get("EAGER_VISION", "1") != "0":
         def _prepare_vision():
             try:
                 init_vision()
