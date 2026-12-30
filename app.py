@@ -11765,6 +11765,24 @@ function _menuTabAllowedForRole(item){
   if (employee) return !['m2','m7','m12','m21'].includes(id);
   return id !== 'm11';
 }
+// Fast client-side fuzzy matching for the menu. It accepts typos and
+// out-of-order characters without any network/database request.
+function _cnFuzzyMatch(query, text){
+  const q=String(query||'').toLowerCase().replace(/[^a-z0-9]+/g,'');
+  const s=String(text||'').toLowerCase();
+  if(!q) return true;
+  const n=s.replace(/[^a-z0-9]+/g,'');
+  if(n.includes(q) || s.includes(String(query).toLowerCase())) return true;
+  let qi=0; for(const ch of n){ if(ch===q[qi]) qi++; if(qi===q.length) return true; }
+  if(q.length < 3) return false;
+  let prev=Array.from({length:q.length+1},(_,i)=>i);
+  for(let i=1;i<=n.length;i++){
+    const cur=[i];
+    for(let j=1;j<=q.length;j++) cur[j]=Math.min(cur[j-1]+1,prev[j]+1,prev[j-1]+(n[i-1]===q[j-1]?0:1));
+    prev=cur;
+  }
+  return prev[q.length] <= (q.length>7?2:1);
+}
 function filterMenuTabs(value){
   const q = String(value || '').trim().toLowerCase();
   const items = document.querySelectorAll('#navMenu .menu-item');
@@ -11772,7 +11790,7 @@ function filterMenuTabs(value){
   items.forEach(item => {
     const meta = MENU_TAB_META[item.id] || {};
     const hay = String(item.dataset.menuSearch || `${meta.name || ''} ${meta.desc || ''} ${item.textContent || ''}`).toLowerCase();
-    const show = _menuTabAllowedForRole(item) && (!q || hay.includes(q));
+    const show = _menuTabAllowedForRole(item) && _cnFuzzyMatch(q, hay);
     item.hidden = !show;
     if (show) visible++;
   });
@@ -27352,10 +27370,10 @@ function roleName(){return typeof LOGIN_ROLE!=='undefined'&&LOGIN_ROLE==='employ
 function createOverlay(){if(byId('cnUxOverlay'))return byId('cnUxOverlay');const e=element('div','cn-ux-overlay');e.id='cnUxOverlay';e.hidden=true;e.addEventListener('click',closeLayers);document.body.append(e);return e}
 function openPalette(){if(!root()||root().style.display==='none')return;closeDrawer();let panel=byId('cnCommandPalette');if(!panel){panel=element('section','cn-palette');panel.id='cnCommandPalette';panel.setAttribute('role','dialog');panel.setAttribute('aria-label','Jump to tab');const input=element('input','cn-palette-search');input.type='search';input.placeholder='Type a tab name…';input.id='cnPaletteSearch';const list=element('div','cn-palette-list');list.id='cnPaletteList';panel.append(input,list);document.body.append(panel);input.addEventListener('input',renderPalette);input.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();list.querySelector('button')?.click()}else if(e.key==='ArrowDown'){e.preventDefault();list.querySelector('button')?.focus()}});list.addEventListener('keydown',e=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const b=e.target.closest('button'),next=e.key==='ArrowDown'?b?.nextElementSibling:b?.previousElementSibling;next?.focus()}})}
 panel.hidden=false;createOverlay().hidden=false;byId('cnPaletteSearch').value='';renderPalette();byId('cnPaletteSearch').focus()}
-function renderPalette(){const inp=byId('cnPaletteSearch'),list=byId('cnPaletteList');if(!inp||!list)return;const q=inp.value.toLowerCase().trim();list.replaceChildren();meta.filter(t=>permitted(t)&&(t.label+' '+t.group).toLowerCase().includes(q)).forEach(t=>{const b=element('button');b.type='button';b.append(element('strong','',t.label),element('small','',t.group==='Ungrouped'?'Workspace':t.group));b.addEventListener('click',()=>{closeLayers();if(t.key==='home')homeClosed=false;showTab(t.key)});list.append(b)});if(!list.children.length)list.append(element('p','','No matching tabs.'))}
+function renderPalette(){const inp=byId('cnPaletteSearch'),list=byId('cnPaletteList');if(!inp||!list)return;const q=inp.value.trim();list.replaceChildren();meta.filter(t=>permitted(t)&&_cnFuzzyMatch(q,t.label+' '+t.group)).forEach(t=>{const b=element('button');b.type='button';b.append(element('strong','',t.label),element('small','',t.group==='Ungrouped'?'Workspace':t.group));b.addEventListener('click',()=>{closeLayers();if(t.key==='home')homeClosed=false;showTab(t.key)});list.append(b)});if(!list.children.length)list.append(element('p','','No matching tabs.'))}
 function closePalette(){const p=byId('cnCommandPalette');if(p)p.hidden=true}
 function closeLayers(){closeDrawer();closePalette();if(byId('cnUxOverlay'))byId('cnUxOverlay').hidden=true}
-function syncPins(){const list=byId('cnPinnedList');if(!list)return;const currentKey=activeMeta().key;const q=(byId('menuTabSearch')?.value||'').toLowerCase();const visible=meta.filter(t=>pins.includes(t.key)&&permitted(t)&&(!q||(t.label+' '+t.group).toLowerCase().includes(q)));const signature=visible.map(t=>t.key).join('|')+'@'+currentKey;if(list.dataset.signature!==signature){list.dataset.signature=signature;list.hidden=!visible.length;list.replaceChildren();if(visible.length){list.append(element('div','cn-pinned-head','Pinned'));visible.forEach(t=>{const b=element('button','cn-pinned-item',t.label);b.type='button';if(t.key===currentKey)b.setAttribute('aria-current','page');b.onclick=()=>{if(t.key==='home')homeClosed=false;showTab(t.key)};list.append(b)})}}meta.forEach(t=>{const b=byId(t.menu);if(!b)return;let pin=b.querySelector('.cn-nav-pin');if(!pin){pin=element('span','cn-nav-pin');pin.setAttribute('role','button');pin.tabIndex=0;pin.addEventListener('click',e=>{e.stopPropagation();e.preventDefault();togglePin(t.key)});pin.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();e.stopPropagation();togglePin(t.key)}});b.append(pin)}const star=pins.includes(t.key)?'★':'☆';if(pin.textContent!==star)pin.textContent=star;pin.setAttribute('aria-pressed',String(pins.includes(t.key)));pin.setAttribute('aria-label',(pins.includes(t.key)?'Unpin ':'Pin ')+t.label)})}
+function syncPins(){const list=byId('cnPinnedList');if(!list)return;const currentKey=activeMeta().key;const q=(byId('menuTabSearch')?.value||'');const visible=meta.filter(t=>pins.includes(t.key)&&permitted(t)&&_cnFuzzyMatch(q,t.label+' '+t.group));const signature=visible.map(t=>t.key).join('|')+'@'+currentKey;if(list.dataset.signature!==signature){list.dataset.signature=signature;list.hidden=!visible.length;list.replaceChildren();if(visible.length){list.append(element('div','cn-pinned-head','Pinned'));visible.forEach(t=>{const b=element('button','cn-pinned-item',t.label);b.type='button';if(t.key===currentKey)b.setAttribute('aria-current','page');b.onclick=()=>{if(t.key==='home')homeClosed=false;showTab(t.key)};list.append(b)})}}meta.forEach(t=>{const b=byId(t.menu);if(!b)return;let pin=b.querySelector('.cn-nav-pin');if(!pin){pin=element('span','cn-nav-pin');pin.setAttribute('role','button');pin.tabIndex=0;pin.addEventListener('click',e=>{e.stopPropagation();e.preventDefault();togglePin(t.key)});pin.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();e.stopPropagation();togglePin(t.key)}});b.append(pin)}const star=pins.includes(t.key)?'★':'☆';if(pin.textContent!==star)pin.textContent=star;pin.setAttribute('aria-pressed',String(pins.includes(t.key)));pin.setAttribute('aria-label',(pins.includes(t.key)?'Unpin ':'Pin ')+t.label)})}
 function togglePin(key){pins=pins.includes(key)?pins.filter(x=>x!==key):[...pins,key];store('cnWorkspacePins',JSON.stringify(pins));syncPins()}
 function initChrome(){if(!root()||byId('cnThemeButton'))return;const nav=byId('navMenu'),bar=root().querySelector('.app-bar-actions');if(!nav||!bar)return;const brand=element('div','cn-sidebar-brand');brand.innerHTML='<span class="cn-brand-monogram" role="img" aria-label="Cosa Nostraa crown monogram"></span><span><strong>COSA NOSTRAA</strong><small>LIVE DASHBOARD</small></span>';nav.prepend(brand);const oldClose=nav.querySelector('.cn-menu-close');if(oldClose){oldClose.removeAttribute('onclick');oldClose.addEventListener('click',()=>setWorkspaceMenu(false));oldClose.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 6l-6 6 6 6"/></svg>';oldClose.title='Collapse navigation';brand.append(oldClose)}
 const pinlist=element('div');pinlist.id='cnPinnedList';const search=nav.querySelector('.cn-menu-search');if(search)search.after(pinlist);else nav.prepend(pinlist);
