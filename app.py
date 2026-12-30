@@ -8816,6 +8816,13 @@ if(!document.getElementById('lgSubmit').disabled)doLogin()}</script>
       <button class="go-btn" id="goBtn" onclick="doVision()" disabled>Scan &amp; Find SKU</button>
       <div id="finderLoader" style="display:none;text-align:center;padding:22px"><div class="spin"></div>Scanning AI vision model…</div>
     </div>
+    <style id="cn-finder-grid">
+#appRoot #gFinder,#gFinder{display:grid!important;grid-template-columns:repeat(5,minmax(0,1fr))!important;gap:14px!important}
+#gFinder>.small-note,#gFinder>.no-data{grid-column:1/-1!important}
+#gFinder>.card{min-width:0!important;width:auto!important;max-width:none!important;overflow-wrap:anywhere}
+@media(max-width:1099px){#appRoot #gFinder,#gFinder{grid-template-columns:repeat(3,minmax(0,1fr))!important}}
+@media(max-width:700px){#appRoot #gFinder,#gFinder{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
+</style>
     <div class="grid" id="gFinder"></div>
     <div id="finderMoreWrap" style="text-align:center;margin:18px 0 28px"></div>
   </div>
