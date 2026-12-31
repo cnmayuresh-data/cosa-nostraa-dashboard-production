@@ -1818,13 +1818,14 @@ def calc_channel(customer, typ):
     t = str(typ or "").strip().lower()
     if _is_amazon_fba_value(customer, typ):
         return "Ecom"
+    if t in ("sor", "sis"): return "SOR"
+    if t in ("purchase", "b2b"): return "B2B"
+    if t == "website": return "D2C"
+    if t == "store": return "Store"
     if any(tok in c for tok in _ECOM_TOKENS):
         return "Ecom"
-    if t in ("sor", "sis"): return "SOR"
     if _is_marketplace_type(t): return "Ecom"
-    if t == "website":    return "D2C"
     if t == "online":     return "Bulk"
-    if t == "purchase":   return "B2B"
     if t == "exhibition": return "Exhibition"
     if t == "bulk":       return "Bulk"
     return str(typ or "").strip() or "Other"
@@ -4951,16 +4952,7 @@ def _live_inv_changes_since(since, role="admin"):
 EMBED_MODE = "none"
 
 
-_VISION_INIT_LOCK = threading.Lock()
-
-
 def init_vision():
-    with _VISION_INIT_LOCK:
-        if not AI_READY:
-            _init_vision_locked()
-
-
-def _init_vision_locked():
     global AI_READY, db_data, processor, dino_model, client, EMBED_MODE
     if GEMINI_KEY and GENAI_AVAILABLE:
         try:
@@ -5123,10 +5115,8 @@ def _space_dinov2_embedding(path):
                         except TypeError:
                             continue
                     return Client(SPACE_ID)
-                ex = ThreadPoolExecutor(max_workers=1)
-                fut = ex.submit(_connect)
-                ex.shutdown(wait=False)
-                if True:
+                with ThreadPoolExecutor(max_workers=1) as ex:
+                    fut = ex.submit(_connect)
                     try:
                         cli = fut.result(timeout=CONNECT_TIMEOUT)
                     except _FutTimeout:
@@ -5140,10 +5130,8 @@ def _space_dinov2_embedding(path):
                 return cli.predict(handle_file(path), **call_kw)
             for call_kw in ({"api_name": "/embed"}, {"api_name": "/predict"}):
                 try:
-                    ex = ThreadPoolExecutor(max_workers=1)
-                    fut = ex.submit(_predict, call_kw)
-                    ex.shutdown(wait=False)
-                    if True:
+                    with ThreadPoolExecutor(max_workers=1) as ex:
+                        fut = ex.submit(_predict, call_kw)
                         try:
                             out = fut.result(timeout=PREDICT_TIMEOUT)
                         except _FutTimeout:
@@ -5214,31 +5202,27 @@ def _hf_dinov2_embedding(path):
     return None
 
 
-def _prepare_query_image(path):
-    """Same preparation as the old dashboard, in a file private to this request."""
-    img = Image.open(path).convert("RGB")
-    img.thumbnail((512, 512))
-    fd, small = tempfile.mkstemp(suffix=".jpg", prefix="q_small_")
-    os.close(fd)
-    img.save(small, format="JPEG", quality=88)
-    return small
-
-
 def get_embedding(path):
-    if EMBED_MODE in ("space", "hf"):
-        small = None
+    if EMBED_MODE == "space":
         try:
-            small = _prepare_query_image(path)
-            if EMBED_MODE == "space":
-                return _space_dinov2_embedding(small)
+            img = Image.open(path).convert("RGB")
+            img.thumbnail((512, 512))
+            small = os.path.join(tempfile.gettempdir(), "_q_small.jpg")
+            img.save(small, format="JPEG", quality=88)
+            return _space_dinov2_embedding(small)
+        except Exception as e:
+            print("space embed prep failed:", e)
+            return None
+    if EMBED_MODE == "hf":
+        try:
+            img = Image.open(path).convert("RGB")
+            img.thumbnail((512, 512))
+            small = os.path.join(tempfile.gettempdir(), "_q_small.jpg")
+            img.save(small, format="JPEG", quality=88)
             return _hf_dinov2_embedding(small)
         except Exception as e:
-            print(EMBED_MODE, "embed prep failed:", e)
+            print("hf embed prep failed:", e)
             return None
-        finally:
-            if small:
-                try: os.remove(small)
-                except OSError: pass
     try:
         img    = Image.open(path).convert("RGB")
         inputs = processor(images=img, return_tensors="pt")
@@ -5249,39 +5233,33 @@ def get_embedding(path):
     except Exception: return None
 
 
-_QUERY_CACHE = {}
-_QUERY_CACHE_LOCK = threading.Lock()
-
-
-def _query_embedding(img_bytes):
-    key = hashlib.sha1(img_bytes).hexdigest()
-    with _QUERY_CACHE_LOCK:
-        if key in _QUERY_CACHE:
-            return _QUERY_CACHE[key]
-    fd, tmp = tempfile.mkstemp(suffix=".jpg", prefix="query_")
+def vision_search(img_bytes, inventory, top_k=10, more_k=0):
+    if not AI_READY or db_data is None: return None
+    _fd, tmp = tempfile.mkstemp(suffix=".jpg", prefix="query_")
     try:
-        with os.fdopen(fd, "wb") as f: f.write(img_bytes)
+        with os.fdopen(_fd, "wb") as f: f.write(img_bytes)
         q = get_embedding(tmp)
     finally:
         try: os.remove(tmp)
         except OSError: pass
-    if q is not None:
-        with _QUERY_CACHE_LOCK:
-            if len(_QUERY_CACHE) >= 64:
-                _QUERY_CACHE.pop(next(iter(_QUERY_CACHE)), None)
-            _QUERY_CACHE[key] = q
-    return q
-
-
-def vision_search(img_bytes, inventory, top_k=10, more_k=0):
-    if not AI_READY or db_data is None: return None
-    q = _query_embedding(img_bytes)
     if q is None: return None
     sims   = db_data["embeddings"] @ q
     order  = np.argsort(sims)[::-1]
     top    = order[:top_k]
     top_skus   = [db_data["skus"][i] for i in top]
     top_scores = [float(sims[i]) for i in top]
+    if top_scores and top_scores[0] < 0.92 and client is not None:
+        try:
+            cands = "\n".join(f"{i+1}. {s}" for i,s in enumerate(top_skus[:5]))
+            resp  = client.models.generate_content(
+                model="gemini-2.0-flash",
+                contents=[
+                    types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+                    types.Part.from_text(text=f"Match this product image to the most likely SKU. Candidates:\n{cands}\nReply ONLY the SKU code.")
+                ],
+            )
+            top_skus[0] = resp.text.strip()
+        except Exception: pass
     if more_k and more_k > 0:
         _seen = {str(x).upper() for x in top_skus}
         _added = 0
@@ -7476,7 +7454,7 @@ table.ro tbody tr:hover td,.ops-page table.ops-table tbody tr:hover td{backgroun
 .wrap>[id^="v"]{padding:18px 0 48px;animation:cnxModuleIn .5s cubic-bezier(.2,.8,.2,1) both}
 .matrix-page-title,.insights-head,.ops-page .ops-head,.smart-hero,#vBulk .bulk-head,#vTarget>.insights-head,#vPayments>.insights-head{
   position:relative!important;overflow:hidden!important;background:var(--cn-panel) !important;border:1px solid rgba(123,91,33,.14)!important;border-radius:24px!important;padding:21px 24px!important;margin:4px 0 18px!important;box-shadow:none !important;color:var(--cn-ink) !important}
-.matrix-page-title:after,.insights-head:after,.ops-page .ops-head:after,.smart-hero:after{content:none!important;display:none!important}
+.matrix-page-title:after,.insights-head:after,.ops-page .ops-head:after,.smart-hero:after{content:"";position:absolute;width:190px;height:190px;border-radius:50%;right:-74px;top:-92px;background:var(--cn-panel);pointer-events:none}
 .matrix-page-title,.insights-title,.ops-page .ops-title,.smart-hero-title{font-family:Inter,"Segoe UI",Arial,sans-serif !important;font-size:clamp(27px,3vw,39px)!important;line-height:1!important;font-weight:650!important;letter-spacing:.1px!important;color:var(--cn-ink) !important;text-transform:none!important}
 .insights-sub,.ops-page .ops-sub,.smart-hero-sub{color:var(--cn-primary)!important;font-size:11px!important;line-height:1.65!important;font-weight:650!important;margin-top:8px!important}
 /* Keep dashboard headings clean: explanatory Hindi/English subtitle lines are hidden. */
@@ -8815,13 +8793,6 @@ if(!document.getElementById('lgSubmit').disabled)doLogin()}</script>
       <button class="go-btn" id="goBtn" onclick="doVision()" disabled>Scan &amp; Find SKU</button>
       <div id="finderLoader" style="display:none;text-align:center;padding:22px"><div class="spin"></div>Scanning AI vision model…</div>
     </div>
-    <style id="cn-finder-grid">
-#appRoot #gFinder,#gFinder{display:grid!important;grid-template-columns:repeat(5,minmax(0,1fr))!important;gap:14px!important}
-#gFinder>.small-note,#gFinder>.no-data{grid-column:1/-1!important}
-#gFinder>.card{min-width:0!important;width:auto!important;max-width:none!important;overflow-wrap:anywhere}
-@media(max-width:1099px){#appRoot #gFinder,#gFinder{grid-template-columns:repeat(3,minmax(0,1fr))!important}}
-@media(max-width:700px){#appRoot #gFinder,#gFinder{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
-</style>
     <div class="grid" id="gFinder"></div>
     <div id="finderMoreWrap" style="text-align:center;margin:18px 0 28px"></div>
   </div>
@@ -15038,26 +15009,6 @@ function exportRO(fmtType, pushPassword){
   downloadTable(headers, data, hasTicks ? 'repeat_orders_selected' : 'repeat_orders_filtered', fmtType, {dropCols:['7D Sale','15D Sale','30D Sale'], dateCols:{'Launch Date':'dd\\-mm\\-yyyy'}});
 }
 let cnFinderBusy = false;
-function cnShrinkImage(dataUrl){
-  if (String(dataUrl).length < 2000000) return Promise.resolve(dataUrl);
-  return new Promise(resolve => {
-    const im = new Image();
-    im.onload = () => {
-      try {
-        const k = Math.min(1, 768 / Math.max(im.naturalWidth, im.naturalHeight));
-        const c = document.createElement('canvas');
-        c.width = Math.max(1, Math.round(im.naturalWidth * k));
-        c.height = Math.max(1, Math.round(im.naturalHeight * k));
-        const x = c.getContext('2d');
-        x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
-        x.drawImage(im, 0, 0, c.width, c.height);
-        resolve(c.toDataURL('image/jpeg', 0.92));
-      } catch(e) { resolve(dataUrl); }
-    };
-    im.onerror = () => resolve(dataUrl);
-    im.src = dataUrl;
-  });
-}
 function setFinderImage(dataUrl){
   if(cnFinderBusy)return;
   imgB64 = dataUrl;
@@ -15164,8 +15115,7 @@ function doVision(){
   _finderAll = []; _finderShown = 0; finderUpdateMoreBtn();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 240000);
-  cnShrinkImage(imgB64)
-    .then(small => fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image:small, more:true}), signal: ctrl.signal}))
+  fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image:imgB64, more:true}), signal: ctrl.signal})
     .then(r => r.json())
     .then(d => {
       if (d.error) throw new Error(d.error);
@@ -15228,8 +15178,7 @@ function doBulkVision(){
   const out = document.getElementById('bulkFinderResults'); if (out) out.innerHTML = '';
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 240000);
-  cnShrinkImage(bulkFinderImgB64)
-    .then(small => fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image:small}), signal: ctrl.signal}))
+  fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image:bulkFinderImgB64}), signal: ctrl.signal})
     .then(r => r.json())
     .then(d => {
       if (d.error) throw new Error(d.error);
@@ -28227,7 +28176,7 @@ def home():
     else:
         resp = app.response_class(HTML, mimetype="text/html")
     resp.set_etag(_html_etag)
-    resp.headers["Cache-Control"] = "private, no-cache"
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     resp.headers["Vary"] = "Accept-Encoding"
     return resp
 REV_ITEM_KEYS = ("total_net_revenue", "rev_yesterday", "rev_month", "rev_fy", "rev_prev_fy",
@@ -31022,8 +30971,7 @@ def _t26_actuals_by_month(rows):
         mk = d[:7]
         if mk not in months:
             continue
-        b = _t26_month_bucket(mk, e.get("raw_customer") or e.get("customer"),
-                              e.get("raw_type") or e.get("type"))
+        b = _t26_bucket(e.get("raw_customer") or e.get("customer"), e.get("raw_type") or e.get("type"))
         slot = by.setdefault(mk, {}).setdefault(b, {"rev": 0.0, "qty": 0.0})
         slot["rev"] += float(e.get("rev") or 0)
         slot["qty"] += float(e.get("qty") or 0)
@@ -33894,33 +33842,12 @@ _TARGET_26_27_MONTHS = (
 )
 _TARGET_26_27 = (
     ('Purchase', 'B2B', (2000000,2500000,2000000,4500000,4500000,4500000,5500000,6500000,5000000,6000000,3600000,4500000)),
-    ('Exhibition', 'B2C', (0,0,0,0,1500000,1500000,0,0,2500000,0,0,0)),
-    ('ECom', 'Marketplace', (2100000,2100000,2800000,2450000,2450000,2400000,0,0,0,0,0,0)),
-    ('ECom', 'Amazon', (0,0,0,0,0,0,1200000,1200000,1500000,3000000,3000000,2000000)),
-    ('ECom', 'Flipkart', (0,0,0,0,0,0,500000,500000,400000,400000,300000,100000)),
-    ('ECom', 'Myntra', (0,0,0,0,0,0,1000000,1000000,1100000,1500000,1500000,800000)),
-    ('ECom', 'Nykaa', (0,0,0,0,0,0,400000,500000,400000,300000,300000,300000)),
-    ('ECom', 'Tata', (0,0,0,0,0,0,100000,100000,100000,100000,100000,100000)),
-    ('ECom', 'AJIO', (0,0,0,0,0,0,200000,200000,200000,100000,100000,100000)),
-    ('ECom', 'Qcom', (0,0,0,0,0,0,500000,500000,400000,300000,200000,200000)),
-    ('ECom', 'Other ECom', (0,0,0,0,0,0,0,0,0,0,0,0)),
+    ('Exhibition', 'B2C', (0,0,0,0,1500000,1500000,0,0,0,2500000,0,0)),
+    ('ECom', 'Marketplace', (2100000,2100000,2800000,2450000,2450000,2400000,3900000,4000000,4400000,4900000,4400000,4200000)),
     ('Website', 'D2C', (6000000,6000000,7000000,6000000,10000000,7500000,14000000,13500000,6950000,9100000,10900000,6621000)),
     ('Store', 'Store', (0,0,0,2000000,2500000,2500000,4000000,4000000,3500000,4000000,4000000,4000000)),
     ('Bulk', 'Bulk', (500000,500000,500000,1500000,1500000,1500000,4500000,4500000,3500000,3500000,3500000,2300000)),
-    ('SOR', 'SOR', (0,0,0,500000,1000000,1000000,0,0,0,0,0,0)),
-    ('SOR', 'PSL Retail', (0,0,0,0,0,0,190000,190000,195000,250000,250000,250000)),
-    ('SOR', 'Aza Fashions', (0,0,0,0,0,0,30000,25000,50000,50000,50000,50000)),
-    ('SOR', 'Parkash Sons', (0,0,0,0,0,0,20000,20000,20000,35000,35000,35000)),
-    ('SOR', 'Madhuram Apparels', (0,0,0,0,0,0,0,0,0,0,0,0)),
-    ('SOR', 'Aditya Birla Fashion', (0,0,0,0,0,0,30000,35000,35000,35000,35000,30000)),
-    ('SOR', 'Join Commerce', (0,0,0,0,0,0,30000,35000,35000,35000,35000,30000)),
-    ('SOR', 'Mirraw', (0,0,0,0,0,0,0,0,0,0,0,0)),
-    ('SOR', 'Kalki Fashion', (0,0,0,0,0,0,150000,300000,300000,300000,200000,200000)),
-    ('SOR', 'N M Fashion Designs', (0,0,0,0,0,0,150000,300000,300000,300000,200000,200000)),
-    ('SOR', 'SV Fashions', (0,0,0,0,0,0,25000,25000,25000,25000,25000,25000)),
-    ('SOR', 'Taj Trade and Transport', (0,0,0,0,0,0,0,0,0,0,0,0)),
-    ('SOR', 'Mohanlal Sons', (0,0,0,0,0,0,0,0,0,0,0,0)),
-    ('SOR', 'Ganpati Textiles', (0,0,0,0,0,0,0,0,0,0,0,0)),
+    ('SOR', 'SOR', (0,0,0,500000,1000000,1000000,600000,905000,935000,1005000,805000,795000)),
 )
 _T26_LABEL_WEBSITE = "Website (DTC)"
 _T26_LABEL_OTHERS  = "Others (Unmapped)"
@@ -33932,7 +33859,7 @@ def _t26_label(typ, channel):
     tl = typ.casefold()
     if tl == "website":  return _T26_LABEL_WEBSITE
     if tl in ("purchase", "exhibition", "store", "bulk"): return typ.title()
-    if tl in ("sor", "sis"): return "SOR" if channel == "SOR" else "SOR - " + channel
+    if tl in ("sor", "sis"): return "SOR"
     return channel
 _T26_CUSTOMER_KEYS = []
 for _t, _ch, _v in _TARGET_26_27:
@@ -33948,7 +33875,8 @@ for _t, _ch, _v in _TARGET_26_27:
     _T26_CUSTOMER_KEYS.append((_t26_label(_t, _ch), _k))
 _T26_ROW_ORDER = [_t26_label(_t, _ch) for _t, _ch, _v in _TARGET_26_27]
 _T26_TYPE_BUCKETS = {"website": _T26_LABEL_WEBSITE, "online": "Bulk", "d2c": _T26_LABEL_WEBSITE,
-                     "purchase": "Purchase", "exhibition": "Exhibition", "store": "Store", "bulk": "Bulk"}
+                     "purchase": "Purchase", "exhibition": "Exhibition", "store": "Store", "bulk": "Bulk",
+                     "marketplace": "Marketplace", "ecom": "Marketplace", "ecommerce": "Marketplace"}
 _T26_MARKETPLACE_TYPES = {"marketplace", "sor", "sis", "ecom", "ecommerce", "regular", "other", "unknown", ""}
 _T26_STAKEHOLDER_BY_TYPE = {"SOR": "Sakshi", "Marketplace": "Mahesh", "ECom": "Mahesh", "Website": "Kiran",
                             "Purchase": "Uma", "Exhibition": "Naman", "Store": "Ravikant", "Bulk": "Sparsh"}
@@ -34026,16 +33954,12 @@ def _apply_target_26_27_rows(rows):
     for i, mk in enumerate(_TARGET_26_27_MONTHS):
         label = datetime(int(mk[:4]), int(mk[5:7]), 1).strftime("%b %Y")
         for t, ch, vals in _TARGET_26_27:
-            if i < 6 and (t == "ECom" and ch != "Marketplace" or t == "SOR" and ch != "SOR"):
-                continue
-            if i >= 6 and ch in ("Marketplace", "SOR"):
-                continue
             _lab = _t26_label(t, ch)
             kept.append({
                 "month": mk, "month_label": label,
                 "stakeholder": _T26_STAKEHOLDER_BY_TYPE.get(t, t),
                 "channel": _lab,
-                "qty_target": _t26_qty_from_sp(_lab, float(vals[i] or 0)), "sp_target": float(vals[i] or 0),
+                "qty_target": 0.0, "sp_target": float(vals[i] or 0),
             })
     return kept
 from functools import lru_cache
@@ -34043,16 +33967,6 @@ from functools import lru_cache
 
 def _t26_bucket(customer, typ):
     return _t26_bucket_cached(str(customer or ""), str(typ or ""))
-
-
-def _t26_month_bucket(month, customer, typ):
-    bucket = _t26_bucket(customer, typ)
-    if month < "2026-10":
-        if bucket in ("Amazon", "Flipkart", "Myntra", "Nykaa", "Tata", "AJIO", "Qcom", "Other ECom"):
-            return "Marketplace"
-        if bucket.startswith("SOR - "):
-            return "SOR"
-    return bucket
 _QCOM_CUSTOMER_KEYS = dict(_ECOM_CHANNEL_KEYS).get("Qcom", ())
 
 
@@ -34071,36 +33985,38 @@ def _t26_bucket_cached(customer, typ):
     if override == "Purchase":
         return "Purchase"
     if override == "SOR":
-        sor = _match_channel_keys(customer, _SOR_CHANNEL_KEYS)
-        if sor:
-            return "SOR - " + sor
+        return "SOR"
     if _is_qcom_customer(customer) and (
             not _is_consumer_type(typ)
             or re.search(r"blinkit|instamart|swiggy", str(customer or "").casefold())):
-        return "Qcom"
-    if not _is_consumer_type(typ):
-        sor = _match_channel_keys(customer, _SOR_CHANNEL_KEYS)
-        if sor:
-            return "SOR - " + sor
+        return "Marketplace"
+    if not _is_consumer_type(typ) and _match_channel_keys(customer, _SOR_CHANNEL_KEYS):
+        return "SOR"
     key = re.sub(r"[^a-z0-9]", "", str(typ or "").casefold())
     if key in _T26_TYPE_BUCKETS:
         return _T26_TYPE_BUCKETS[key]
     if key == "b2b":
         return "Purchase"
+    if key in ("sor", "sis"):
+        return "SOR"
     if _is_amazon_fba_value(customer, typ):
-        return "Amazon"
+        return "Marketplace"
     text = str(customer or "").casefold()
     compact = re.sub(r"[^a-z0-9]", "", text)
     words = set(re.findall(r"[a-z0-9]+", text))
     marketplace_keys = ("amazon", "flipkart", "myntra", "nykaa", "tata", "tatacliq",
                         "ajio", "blinkit", "instamart", "zepto", "swiggy",
                         "bigbasket", "fnp", "ferns", "quickcommerce")
+    if any(k in compact for k in marketplace_keys):
+        return "Marketplace"
     for label, keys in _T26_CUSTOMER_KEYS:
         if any((k in words) if len(k) <= 4 else (k in compact) for k in keys):
-            return label
+            return "SOR" if label.startswith("SOR") else "Marketplace"
     if (_is_marketplace_type(typ) or _is_qcom_customer(customer)
             or _is_amazon_fba_value(customer, typ) or calc_channel(customer, typ) == "Ecom"):
-        return "Other ECom"
+        return "Marketplace"
+    if _match_channel_keys(customer, _SOR_CHANNEL_KEYS):
+        return "SOR"
     return _T26_LABEL_OTHERS
 
 
@@ -34111,7 +34027,7 @@ def _t26_targets_for_month(month_key, old_targets):
         for t, ch, vals in _TARGET_26_27:
             lab = _t26_label(t, ch)
             sp, qt = out.get(lab, (0.0, 0.0))
-            out[lab] = (sp + float(vals[i] or 0), qt + _t26_qty_from_sp(lab, float(vals[i] or 0)))
+            out[lab] = (sp + float(vals[i] or 0), qt)
         return out
     for t in old_targets or []:
         if t.get("month") != month_key:
@@ -34194,8 +34110,7 @@ def _build_daily_revenue_glimpse_uncached(src_rows, targets, month=""):
                 and not (lm_start_iso <= d <= lm_end_iso):
             continue
         rev = float(e.get("rev") or 0)
-        b = _t26_month_bucket(d[:7], e.get("raw_customer") or e.get("customer"),
-                              e.get("raw_type") or e.get("type"))
+        b = _t26_bucket(e.get("raw_customer") or e.get("customer"), e.get("raw_type") or e.get("type"))
         slot = buckets.get(b) or buckets[_T26_LABEL_OTHERS]
         qty = float(e.get("qty") or 0)
         if fy_start_iso <= d <= today_iso:
@@ -36262,7 +36177,7 @@ def _build_at_risk(gap_days=60, min_orders=2, force=False):
             "last_order": last.strftime("%d-%b-%Y"),
             "days_since": gap,
             "avg_gap_days": avg_gap,
-            "total_qty": int(round(c["qty"])),
+            "total_qty": round(c["qty"], 4),
             "total_rev": round(c["rev"], 2),
             "type": c["type"],
             "first_order": dts[0].strftime("%d-%b-%Y"),
@@ -36339,13 +36254,13 @@ def _build_taxon_details(d1="", d2="", types=None):
     for tax, a in agg.items():
         rows.append({
             "taxon": tax,
-            "net_revenue": round(a["rev"], 0),
-            "final_qty": int(round(a["qty"])),
+            "net_revenue": round(a["rev"], 4),
+            "final_qty": round(a["qty"], 4),
             "sku_count": len(a["skus"]),
         })
     rows.sort(key=lambda x: x["net_revenue"], reverse=True)
-    total_rev = round(sum(r["net_revenue"] for r in rows), 0)
-    total_qty = int(round(sum(r["final_qty"] for r in rows)))
+    total_rev = round(sum(r["net_revenue"] for r in rows), 4)
+    total_qty = round(sum(r["final_qty"] for r in rows), 4)
     agg.clear()
     _gc.collect(); _malloc_trim()
     return {"rows": rows, "total_rev": total_rev, "total_qty": total_qty}
@@ -37614,7 +37529,7 @@ def search():
         comp = cached_data[0] if cached_data else []
         _want_more = bool((request.json or {}).get("more"))
         results    = vision_search(img_bytes, comp, top_k=10, more_k=(10 if _want_more else 0))
-        if results and any(r.get("status") == "No Record" or not r.get("image_url") for r in results):
+        if results is not None:
             _enrich_vision_results_from_supabase(results)
         if results is not None and _role == "employee":
             results, _ = _employee_view(results, {})
@@ -39203,7 +39118,7 @@ def _start_background_threads():
         _wstage("idle", "Background warm-up disabled by environment")
         return
     _LAUNCHED = True
-    if os.environ.get("EAGER_VISION", "1") != "0":
+    if os.environ.get("EAGER_VISION") == "1":
         def _prepare_vision():
             try:
                 init_vision()
