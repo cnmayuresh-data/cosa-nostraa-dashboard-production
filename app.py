@@ -5311,11 +5311,14 @@ def vision_search(img_bytes, inventory, top_k=10, more_k=0):
             top_skus.append(_sk); top_scores.append(float(sims[_i]))
             _added += 1
             if _added >= more_k: break
+    by_sku, by_base = {}, {}
+    for it0 in inventory:
+        by_sku.setdefault(it0["sku"].upper(), it0)
+        by_base.setdefault(base_sku(it0["sku"]), it0)
     out = []
     _shown = set()
     for _n, (sku, score) in enumerate(zip(top_skus, top_scores)):
-        m = next((i for i in inventory if i["sku"].upper()==str(sku).upper()), None)
-        if not m: m = next((i for i in inventory if base_sku(i["sku"])==base_sku(sku)), None)
+        m = by_sku.get(str(sku).upper()) or by_base.get(base_sku(sku))
         _rk = str(m["sku"] if m else sku).upper()
         if _n >= top_k and _rk in _shown: continue
         _shown.add(_rk)
@@ -15069,12 +15072,12 @@ function exportRO(fmtType, pushPassword){
 }
 let cnFinderBusy = false;
 function cnShrinkImage(dataUrl){
-  if (String(dataUrl).length < 2000000) return Promise.resolve(dataUrl);
+  if (String(dataUrl).length < 400000) return Promise.resolve(dataUrl);
   return new Promise(resolve => {
     const im = new Image();
     im.onload = () => {
       try {
-        const k = Math.min(1, 768 / Math.max(im.naturalWidth, im.naturalHeight));
+        const k = Math.min(1, 1024 / Math.max(im.naturalWidth, im.naturalHeight));
         const c = document.createElement('canvas');
         c.width = Math.max(1, Math.round(im.naturalWidth * k));
         c.height = Math.max(1, Math.round(im.naturalHeight * k));
@@ -37583,6 +37586,9 @@ def api_debug():
     return jsonify(CACHE.get("debug", {}))
 
 
+_FINDER_DETAIL_CACHE = {}
+
+
 def _enrich_vision_results_from_supabase(results):
     """Fill cold-start finder cards without waiting for the full sales build."""
     from urllib.parse import quote
@@ -37596,33 +37602,50 @@ def _enrich_vision_results_from_supabase(results):
     ))
     if not keys:
         return
+    now = time.time()
+    missing = [k for k in keys if now - _FINDER_DETAIL_CACHE.get(k, (0, None))[0] > 600]
+
+    def fetch():
+        try:
+            query = """
+            with p as (
+                select distinct on (upper(trim(sku::text)))
+                    upper(trim(sku::text)) as sku, image_link, taxon, plating,
+                    mrp, product_name
+                from cosa.product_master
+                where upper(trim(sku::text)) = any(%s::text[])
+                order by upper(trim(sku::text)), s_no desc nulls last
+            ), i as (
+                select distinct on (upper(trim(sku_no::text)))
+                    upper(trim(sku_no::text)) as sku, inv_stock,
+                    blocked_stock, wip_inventory
+                from cosa.inventory_master
+                where upper(trim(sku_no::text)) = any(%s::text[])
+                order by upper(trim(sku_no::text)), synced_at desc nulls last
+            )
+            select coalesce(p.sku, i.sku), p.image_link, p.taxon, p.plating,
+                   p.mrp, p.product_name, i.inv_stock, i.blocked_stock,
+                   i.wip_inventory
+            from p full join i using (sku)
+            """
+            with _supabase_connect() as db:
+                db.execute("set transaction read only")
+                db.execute("set local statement_timeout='20s'")
+                rows = db.execute(query, (missing, missing)).fetchall()
+            got = {str(r[0]).upper(): r for r in rows}
+            for k in missing:
+                _FINDER_DETAIL_CACHE[k] = (time.time(), got.get(k))
+        except Exception as exc:
+            print("Finder product enrichment failed:", str(exc)[:180], flush=True)
+
+    if missing:
+        # A slow database fills the cache for the next search instead of blocking.
+        worker = threading.Thread(target=fetch, daemon=True)
+        worker.start()
+        worker.join(6)
     try:
-        query = """
-        with p as (
-            select distinct on (upper(trim(sku::text)))
-                upper(trim(sku::text)) as sku, image_link, taxon, plating,
-                mrp, product_name
-            from cosa.product_master
-            where upper(trim(sku::text)) = any(%s::text[])
-            order by upper(trim(sku::text)), s_no desc nulls last
-        ), i as (
-            select distinct on (upper(trim(sku_no::text)))
-                upper(trim(sku_no::text)) as sku, inv_stock,
-                blocked_stock, wip_inventory
-            from cosa.inventory_master
-            where upper(trim(sku_no::text)) = any(%s::text[])
-            order by upper(trim(sku_no::text)), synced_at desc nulls last
-        )
-        select coalesce(p.sku, i.sku), p.image_link, p.taxon, p.plating,
-               p.mrp, p.product_name, i.inv_stock, i.blocked_stock,
-               i.wip_inventory
-        from p full join i using (sku)
-        """
-        with _supabase_connect() as db:
-            db.execute("set transaction read only")
-            db.execute("set local statement_timeout='25s'")
-            rows = db.execute(query, (keys, keys)).fetchall()
-        found = {str(r[0]).upper(): r for r in rows}
+        found = {k: _FINDER_DETAIL_CACHE[k][1] for k in keys
+                 if _FINDER_DETAIL_CACHE.get(k, (0, None))[1]}
         for item in results:
             sku = sku_key(item.get("sku"))
             row = found.get(sku)
@@ -37670,9 +37693,17 @@ def search():
         cached_data = CACHE.get("data")
         comp = cached_data[0] if cached_data else []
         _want_more = bool((request.json or {}).get("more"))
-        results    = vision_search(img_bytes, comp, top_k=10, more_k=(10 if _want_more else 0))
+        t0 = time.time()
+        if AI_READY:
+            _query_embedding(img_bytes)
+        t1 = time.time()
+        failed = AI_READY and hashlib.sha1(img_bytes).hexdigest() not in _QUERY_CACHE
+        results    = None if failed else vision_search(img_bytes, comp, top_k=10, more_k=(10 if _want_more else 0))
+        t2 = time.time()
         if results and any(r.get("status") == "No Record" or not r.get("image_url") for r in results):
             _enrich_vision_results_from_supabase(results)
+        print("[finder] model %.1fs | match %.1fs | details %.1fs | upload %d KB"
+              % (t1 - t0, t2 - t1, time.time() - t2, len(img_bytes) // 1024), flush=True)
         if results is not None and _role == "employee":
             results, _ = _employee_view(results, {})
         if results is None:
@@ -39270,6 +39301,12 @@ def _start_background_threads():
         def _prepare_vision():
             try:
                 init_vision()
+                if AI_READY and EMBED_MODE == "space":
+                    buf = io.BytesIO()
+                    Image.new("RGB", (64, 64), (255, 255, 255)).save(buf, format="JPEG")
+                    t0 = time.time()
+                    ok = _query_embedding(buf.getvalue()) is not None
+                    print("[finder] model warm-up %s in %.1fs" % ("ok" if ok else "failed", time.time() - t0), flush=True)
             except Exception as e:
                 print("vision init skipped:", str(e)[:120])
         threading.Thread(target=_prepare_vision, daemon=True).start()
