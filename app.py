@@ -301,10 +301,10 @@ except Exception:
     psycopg = None
     _PSYCOPG_AVAILABLE = False
 try:
-    from PIL import Image
+    from PIL import Image, ImageOps
     PIL_AVAILABLE = True
 except Exception as _pil_err:
-    Image = None
+    Image = ImageOps = None
     PIL_AVAILABLE = False
     print("Pillow not installed — image features limited.", str(_pil_err)[:120])
 ML_AVAILABLE = False
@@ -785,7 +785,10 @@ def _load_supabase_core_frames_impl(force=False, view_workers=2):
         return pd.DataFrame({"Order ID": rows["order_id"].where(rows["source_system"].ne("historical_excel"), ""), "SKU": rows["sku"], "Order_Date": rows["order_date"],
             "Channel": rows["platform"], "Final Qty": rows["final_qty"], "Return Qty": rows["rto_qty"],
             "Qty": rows["qty"], "Return Type": rows["return_type"], "Return Date": rows["return_date"], "Selling Price": rows["actual_sp"], "MRP": rows["mrp"],
-            "Payout to Seller": rows["payout_to_seller"], "Payment Mode": rows["website_type"]})
+            "Payout to Seller": rows["payout_to_seller"], "Payment Mode": rows["website_type"],
+            # City-wise Rakhi report; keep these last so column positions do not move.
+            "Shipping City": rows["shipping_city"], "Shipping State": rows["shipping_state"],
+            "Shipping Pincode": rows["shipping_pincode"]})
     # Legacy Website consumers expect a particular column layout. Supply a
     # named, explicit mapping instead of reading unrelated positional values.
     # The DB does not expose customer name/full billing address; do not invent
@@ -897,7 +900,9 @@ def _read_supabase_inventory_frame(report_progress=False):
         raise ValueError("WIP sheet has conflicting duplicate SKU quantities; please correct duplicate rows")
     lookup = mapping.drop_duplicates("key").set_index("key")["qty"]
     inv["Inv WIP"] = inv["SKU"].fillna("").astype(str).str.strip().str.upper().map(lookup)
-    inv["WH+WIP"] = pd.to_numeric(inv["Inv Stock"], errors="coerce") + inv["Inv WIP"]
+    # A SKU that is absent from the WIP sheet has zero WIP, not an unknown total.
+    inv["WH+WIP"] = (pd.to_numeric(inv["Inv Stock"], errors="coerce").fillna(0)
+                     + pd.to_numeric(inv["Inv WIP"], errors="coerce").fillna(0))
     return inv
 
 def _sheet_links_data():
@@ -1013,11 +1018,13 @@ def _ensure_pkl():
                 f.write(first)
                 for chunk in r.iter_content(1 << 20):
                     f.write(chunk)
+            sz = os.path.getsize(PKL_FILE + ".part")
+            expected = 0 if r.headers.get("Content-Encoding") else int(r.headers.get("Content-Length") or 0)
+            if sz < 1e6 or (expected and sz != expected):
+                print(f"  -> incomplete download ({sz/1e6:.1f} MB)")
+                os.remove(PKL_FILE + ".part"); continue
             os.replace(PKL_FILE + ".part", PKL_FILE)
-            sz = os.path.getsize(PKL_FILE)
             print(f"PKL downloaded OK ({sz/1e6:.1f} MB)")
-            if sz < 1e6:
-                os.remove(PKL_FILE); continue
             _PKL_LAST_FAIL_TS = 0.0
             return True
         except Exception as e:
@@ -3497,7 +3504,7 @@ def _refresh_data():
                 elif consumer_line_rev_web > 0 and gross_qty_web > 0 and qty_web < gross_qty_web:
                     consumer_line_rev_web *= qty_web / gross_qty_web
                 consumer_line_rev_web = float(consumer_line_rev_web or 0.0)
-                if web_orders.attrs.get("source_system") == "Supabase cosa.Sales":
+                if str(web_orders.attrs.get("source_system") or "").startswith("Supabase"):
                     city_web = clean(r.get("Billing Address City"))
                     pin_web = clean(r.get("Shipping Address Pincode"))
                     state_web = clean(r.get("Billing Address State")) or (_pincode_to_state(pin_web) if pin_web else "")
@@ -4967,6 +4974,7 @@ def _live_inv_changes_since(since, role="admin"):
             out[k] = {f: (0 if (role == "employee" and f in REV_ITEM_KEYS) else it.get(f)) for f in _LIVE_INV_OUT}
     return out
 EMBED_MODE = "none"
+_VISION_ERROR = {"msg": ""}
 
 
 _VISION_INIT_LOCK = threading.Lock()
@@ -4987,21 +4995,34 @@ def _init_vision_locked():
             print("Gemini client init failed:", e)
     _ensure_pkl()
     try:
-        with open(PKL_FILE,"rb") as f: raw_db = pickle.load(f)
+        with open(PKL_FILE,"rb") as f:
+            try:
+                raw_db = pickle.load(f)
+            except (EOFError, pickle.UnpicklingError) as e:
+                # A half-written file would otherwise disable the finder forever.
+                os.replace(PKL_FILE, PKL_FILE + ".bad")
+                raise RuntimeError("sku_finder.pkl is damaged; it will be downloaded again on the next search") from e
         emb_key = next((k for k in ("embeddings","emb","vectors","features") if k in raw_db), None)
         sku_key = next((k for k in ("skus","sku","labels","names","ids")       if k in raw_db), None)
         if emb_key is None or sku_key is None:
             raise KeyError(f"pkl keys found: {list(raw_db.keys())}")
-        db_data = {
-            "embeddings": np.asarray(raw_db[emb_key], dtype=np.float32),
-            "skus":       [str(x) for x in raw_db[sku_key]],
-        }
+        emb = np.asarray(raw_db[emb_key], dtype=np.float32)
+        labels = [str(x) for x in raw_db[sku_key]]
+        if emb.ndim != 2 or len(emb) != len(labels):
+            raise ValueError(f"embeddings {emb.shape} do not match {len(labels)} SKUs")
+        norms = np.linalg.norm(emb, axis=1, keepdims=True)
+        if len(emb) and np.abs(norms - 1).max() > 1e-3:
+            emb = emb / np.maximum(norms, 1e-9)
+        db_data = {"embeddings": emb, "skus": labels}
         print(f"SKU embedding DB loaded ({len(db_data['skus'])} SKUs).")
     except FileNotFoundError:
         print(f"{PKL_FILE} not found - SKU Finder disabled.")
+        _VISION_ERROR["msg"] = ("sku_finder.pkl could not be downloaded. Check that the Google Drive file is shared "
+                                "with 'Anyone with the link', or set PKL_URL. A new attempt is made after 5 minutes.")
         return
     except Exception as e:
         print("SKU DB load issue:", e)
+        _VISION_ERROR["msg"] = "SKU image index could not be loaded: " + str(e)[:160]
         return
     if ML_AVAILABLE:
         try:
@@ -5024,19 +5045,9 @@ def _init_vision_locked():
         print("SKU Finder ready (Hugging Face API embeddings — lite server mode).")
     else:
         print("No torch and no SPACE_ID/HF_TOKEN — SKU Finder disabled.")
+        _VISION_ERROR["msg"] = "No image model is configured: set SPACE_ID, HF_TOKEN or ENABLE_ML=1."
 _HF_LAST_ERROR = {"msg": ""}
 _SPACE_CLI = {"cli": None}
-
-
-def _wake_space():
-    try:
-        host = str(SPACE_ID or "").strip().lower().replace("/", "-").replace("_", "-")
-        if not host:
-            return
-        requests.get("https://%s.hf.space/" % host, timeout=(8, 25),
-                     headers={"User-Agent": "Mozilla/5.0"})
-    except Exception as _e:
-        print("Space wake ping:", type(_e).__name__)
 
 
 def _space_root():
@@ -5044,22 +5055,44 @@ def _space_root():
     return "https://%s.hf.space" % host
 
 
+_SPACE_HTTP = requests.Session()
+_SPACE_API = {"base": "", "name": "", "ts": 0.0}
+
+
+def _space_headers():
+    return {"Authorization": "Bearer " + HF_TOKEN} if HF_TOKEN else {}
+
+
+def _space_api(timeout, force=False):
+    """Endpoint of the Space, remembered so each search skips one round trip."""
+    if not force and _SPACE_API["base"] and time.time() - _SPACE_API["ts"] < 6 * 3600:
+        return _SPACE_API["base"], _SPACE_API["name"]
+    root = _space_root()
+    r = _SPACE_HTTP.get(root + "/config", headers=_space_headers(), timeout=timeout)
+    if r.status_code in (401, 403, 404):
+        raise PermissionError("HTTP %s: check SPACE_ID, and HF_TOKEN if the Space is private" % r.status_code)
+    r.raise_for_status()
+    cfg = r.json()
+    names = [d.get("api_name") for d in cfg.get("dependencies", []) if isinstance(d.get("api_name"), str)]
+    api = next((n for n in ("embed", "predict") if n in names), None) or next(
+        (n for n in names if not n.startswith(("js_fn", "lambda"))), "predict")
+    _SPACE_API.update(base=root + str(cfg.get("api_prefix") or "").rstrip("/"), name=api, ts=time.time())
+    return _SPACE_API["base"], _SPACE_API["name"]
+
+
 def _space_keep_awake():
-    """Ping the Space so a free server is not asleep when someone searches."""
-    headers = {"Authorization": "Bearer " + HF_TOKEN} if HF_TOKEN else {}
+    """Run a small real scan so the free Space and its model are warm before someone searches."""
     while True:
         try:
-            r = requests.get(_space_root() + "/config", headers=headers, timeout=(15, 60))
-            print("[finder] Space ping: HTTP", r.status_code, flush=True)
+            _vision_self_test()
         except Exception as e:
-            print("[finder] Space ping failed:", type(e).__name__, flush=True)
+            print("[finder] warm-up failed:", type(e).__name__, flush=True)
         time.sleep(3 * 3600)
 
 
-def _space_http_embedding(path, budget=170):
+def _space_http_embedding(path, budget=100):
     """Call the HF Space over Gradio's REST API, never longer than `budget` seconds."""
-    root = _space_root()
-    headers = {"Authorization": "Bearer " + HF_TOKEN} if HF_TOKEN else {}
+    headers = _space_headers()
     deadline = time.time() + budget
     step, last = "waking the Space", ""
     def left(cap):
@@ -5070,28 +5103,21 @@ def _space_http_embedding(path, budget=170):
     while time.time() < deadline - 2:
         try:
             step = "waking the Space"
-            r = requests.get(root + "/config", headers=headers, timeout=left(30))
-            if r.status_code in (401, 403, 404):
-                last = "HTTP %s: check SPACE_ID, and HF_TOKEN if the Space is private" % r.status_code
-                break
-            r.raise_for_status()
-            cfg = r.json()
-            base = root + str(cfg.get("api_prefix") or "").rstrip("/")
-            names = [d.get("api_name") for d in cfg.get("dependencies", []) if isinstance(d.get("api_name"), str)]
-            api = "embed" if "embed" in names else ("predict" if "predict" in names else next((n for n in names if n not in ("js_fn", "lambda") and not n.startswith("js_fn")), "predict"))
+            base, api = _space_api(left(30))
             step = "uploading the image"
             with open(path, "rb") as f:
-                up = requests.post(base + "/upload", headers=headers, timeout=left(60),
-                                   files={"files": ("query.jpg", f, "image/jpeg")})
+                up = _SPACE_HTTP.post(base + "/upload", headers=headers, timeout=left(60),
+                                      files={"files": ("query.jpg", f, "image/jpeg")})
             up.raise_for_status()
             payload = {"data": [{"path": up.json()[0], "meta": {"_type": "gradio.FileData"}}]}
             step = "running the model"
-            call = requests.post(base + "/call/" + api, headers=headers, json=payload, timeout=left(30))
+            call = _SPACE_HTTP.post(base + "/call/" + api, headers=headers, json=payload, timeout=left(30))
             call.raise_for_status()
-            with requests.get(base + "/call/%s/%s" % (api, call.json()["event_id"]),
-                              headers=headers, timeout=left(60), stream=True) as res:
+            with _SPACE_HTTP.get(base + "/call/%s/%s" % (api, call.json()["event_id"]),
+                                 headers=headers, timeout=left(60), stream=True) as res:
                 res.raise_for_status()
                 event = ""
+                # One-byte chunks: a larger read would wait for the stream to close.
                 for raw in res.iter_lines(chunk_size=1):
                     left(1)
                     line = raw.decode("utf-8")
@@ -5106,88 +5132,69 @@ def _space_http_embedding(path, budget=170):
                         _HF_LAST_ERROR["msg"] = ""
                         return v / (np.linalg.norm(v) + 1e-9)
             raise RuntimeError("Space sent no result")
+        except PermissionError as e:
+            last = str(e)
+            break
         except Exception as e:
             last = f"{type(e).__name__}: {str(e)[:100]}"
             print("[finder] failed while", step, "-", last, flush=True)
-            time.sleep(min(5, max(0, deadline - time.time())))
+            _SPACE_API["base"] = ""
+            time.sleep(min(3, max(0, deadline - time.time())))
     _HF_LAST_ERROR["msg"] = "failed while %s (%s)" % (step, last)
     return None
 
 
 def _space_dinov2_embedding(path):
+    """Direct REST call first; the heavier gradio client only when that fails."""
+    v = _space_http_embedding(path)
+    if v is not None:
+        return v
+    first_error = _HF_LAST_ERROR["msg"]
     try:
         from gradio_client import Client, handle_file
     except Exception:
-        return _space_http_embedding(path)
-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutTimeout
-    # Free Hugging Face Spaces can need a couple of minutes to cold-start.
-    # Keep the request alive long enough for the first real scan to complete.
-    CONNECT_TIMEOUT = 90
-    PREDICT_TIMEOUT  = 120
-    _deadline = time.time() + 240
-    last = ""
-    for attempt in range(3):
-        if attempt and time.time() > _deadline - 20:
-            break
+        return None
+    # The browser stops waiting at 200 seconds, so never work past that.
+    deadline = time.time() + 75
+    def run(fn):
+        remaining = deadline - time.time()
+        if remaining <= 1:
+            raise TimeoutError("time limit reached")
+        ex = _cf.ThreadPoolExecutor(max_workers=1)
         try:
-            cli = _SPACE_CLI["cli"]
-            if cli is None:
-                if attempt:
-                    _wake_space()
-                def _connect():
-                    for kw in ({"httpx_kwargs": {"timeout": 60.0}}, {}, {"token": HF_TOKEN or None}, {"hf_token": HF_TOKEN or None}):
-                        try:
-                            return Client(SPACE_ID, verbose=False, **kw)
-                        except TypeError:
-                            continue
-                    return Client(SPACE_ID)
-                ex = ThreadPoolExecutor(max_workers=1)
-                fut = ex.submit(_connect)
-                ex.shutdown(wait=False)
-                if True:
-                    try:
-                        cli = fut.result(timeout=CONNECT_TIMEOUT)
-                    except _FutTimeout:
-                        last = f"HF Space connect timed out after {CONNECT_TIMEOUT}s — the Space may be asleep, try again (cold-start takes 30-60s)"
-                        print("Space embed:", last)
-                        time.sleep(3)
-                        continue
-                _SPACE_CLI["cli"] = cli
-            out = None
-            def _predict(call_kw):
-                return cli.predict(handle_file(path), **call_kw)
-            for call_kw in ({"api_name": "/embed"}, {"api_name": "/predict"}):
-                try:
-                    ex = ThreadPoolExecutor(max_workers=1)
-                    fut = ex.submit(_predict, call_kw)
-                    ex.shutdown(wait=False)
-                    if True:
-                        try:
-                            out = fut.result(timeout=PREDICT_TIMEOUT)
-                        except _FutTimeout:
-                            last = f"HF Space predict timed out after {PREDICT_TIMEOUT}s"
-                            print("Space embed:", last)
-                            continue
-                    break
-                except (ValueError, KeyError) as ve:
-                    last = f"{type(ve).__name__}: {str(ve)[:100]}"
-                    continue
-            if out is None:
-                raise RuntimeError(last or "no usable endpoint on Space")
-            v = np.asarray(out, dtype=np.float32).reshape(-1)
-            if v.shape[0] != 768:
-                last = f"unexpected embedding size {v.shape}"
-                print("Space embed:", last); break
-            v = v / (np.linalg.norm(v) + 1e-9)
-            _HF_LAST_ERROR["msg"] = ""
-            return v
-        except Exception as e:
-            last = f"{type(e).__name__}: {str(e)[:140]}"
-            print("Space embed error:", last)
-            _SPACE_CLI["cli"] = None
-            time.sleep(4)
-    _HF_LAST_ERROR["msg"] = last
-    return None
+            return ex.submit(fn).result(timeout=remaining)
+        finally:
+            ex.shutdown(wait=False)
+    def connect():
+        for kw in ({"token": HF_TOKEN or None}, {"hf_token": HF_TOKEN or None}):
+            try:
+                return Client(SPACE_ID, verbose=False, **kw)
+            except TypeError:
+                continue
+        return Client(SPACE_ID)
+    try:
+        cli = _SPACE_CLI["cli"]
+        if cli is None:
+            cli = _SPACE_CLI["cli"] = run(connect)
+        out = None
+        for api in ("/embed", "/predict"):
+            try:
+                out = run(lambda api=api: cli.predict(handle_file(path), api_name=api))
+                break
+            except (ValueError, KeyError):
+                continue
+        if out is None:
+            raise RuntimeError("no usable endpoint on the Space")
+        v = np.asarray(out, dtype=np.float32).reshape(-1)
+        if v.shape[0] != 768:
+            raise RuntimeError(f"unexpected embedding size {v.shape}")
+        _HF_LAST_ERROR["msg"] = ""
+        return v / (np.linalg.norm(v) + 1e-9)
+    except Exception as e:
+        _SPACE_CLI["cli"] = None
+        print("Space client error:", type(e).__name__, str(e)[:140], flush=True)
+        _HF_LAST_ERROR["msg"] = first_error or f"{type(e).__name__}: {str(e)[:140]}"
+        return None
 
 
 def _hf_dinov2_embedding(path):
@@ -5200,10 +5207,11 @@ def _hf_dinov2_embedding(path):
     bases = ("https://router.huggingface.co/hf-inference/models/facebook/dinov2-base",
              "https://api-inference.huggingface.co/models/facebook/dinov2-base")
     last = ""
-    for attempt in range(4):
+    deadline = time.time() + 170
+    while time.time() < deadline - 5:
         for base in bases:
             try:
-                r = requests.post(base, data=data, timeout=(15, 120),
+                r = requests.post(base, data=data, timeout=(15, max(5, min(90, deadline - time.time()))),
                                   headers={"Authorization": f"Bearer {HF_TOKEN}",
                                            "Content-Type": "image/jpeg",
                                            "x-wait-for-model": "true",
@@ -5227,14 +5235,22 @@ def _hf_dinov2_embedding(path):
             except Exception as e:
                 last = f"{type(e).__name__}: {str(e)[:120]}"
                 print("HF dinov2 error:", last)
-        time.sleep(6)
+        time.sleep(min(6, max(0, deadline - time.time())))
     _HF_LAST_ERROR["msg"] = last
     return None
 
 
 def _prepare_query_image(path):
-    """Same preparation as the old dashboard, in a file private to this request."""
-    img = Image.open(path).convert("RGB")
+    """Upright, flattened, model-sized copy in a file private to this request."""
+    img = Image.open(path)
+    img = ImageOps.exif_transpose(img)
+    if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:
+        img = img.convert("RGBA")
+        flat = Image.new("RGB", img.size, (255, 255, 255))
+        flat.paste(img, mask=img.getchannel("A"))
+        img = flat
+    else:
+        img = img.convert("RGB")
     img.thumbnail((512, 512))
     fd, small = tempfile.mkstemp(suffix=".jpg", prefix="q_small_")
     os.close(fd)
@@ -5242,29 +5258,116 @@ def _prepare_query_image(path):
     return small
 
 
+# The remote Space is a free shared machine. Where this machine has the ML
+# libraries and spare memory (Colab does), the same model runs here instead.
+_LOCAL_VISION = {"ready": False, "status": "off", "torch": None}
+
+
+def _mem_available_gb():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1048576
+    except OSError:
+        pass
+    return 0.0
+
+
+def _local_embedding(path):
+    _torch = _LOCAL_VISION["torch"] or torch
+    with Image.open(path) as im:
+        inputs = processor(images=im.convert("RGB"), return_tensors="pt")
+    with _torch.no_grad():
+        out = dino_model(**inputs)
+    v = out.last_hidden_state[0, 0].detach().cpu().numpy().astype(np.float32)
+    return v / (np.linalg.norm(v) + 1e-9)
+
+
+def _finder_test_image():
+    """A shape with detail; a flat colour would not prove that two models agree."""
+    y, x = np.mgrid[0:256, 0:256]
+    ring = np.abs(np.hypot(x - 128, y - 128) - 70) < 16
+    rgb = np.stack([240 - x // 6, 236 - y // 6, 230 - (x + y) // 10], axis=-1)
+    rgb[ring] = (196, 154, 60)
+    rgb[40:70, 112:144] = (150, 20, 40)
+    fd, path = tempfile.mkstemp(suffix=".jpg", prefix="finder_test_")
+    os.close(fd)
+    Image.fromarray(rgb.astype(np.uint8)).save(path, format="JPEG", quality=92)
+    return path
+
+
+def _load_local_vision():
+    """Load DINOv2 on this machine and use it only if it agrees with the Space."""
+    global processor, dino_model
+    mode = os.environ.get("FINDER_LOCAL", "auto").strip().lower()
+    if mode in ("0", "off", "false", "no") or EMBED_MODE not in ("space", "hf"):
+        return
+    forced = mode in ("1", "on", "true", "yes")
+    import importlib.util
+    if any(importlib.util.find_spec(m) is None for m in ("torch", "transformers")):
+        _LOCAL_VISION["status"] = "torch/transformers not installed"
+        return
+    # Let the sales data finish first; both need CPU and memory at startup.
+    until = time.time() + 900
+    while not forced and CACHE.get("data") is None and time.time() < until:
+        time.sleep(5)
+    if not forced and _mem_available_gb() < 4:
+        _LOCAL_VISION["status"] = "not enough free memory"
+        return
+    path = None
+    try:
+        _LOCAL_VISION["status"] = "loading"
+        import torch as _torch
+        from transformers import AutoImageProcessor as _Proc, AutoModel as _Model
+        proc = _Proc.from_pretrained("facebook/dinov2-base")
+        model = _Model.from_pretrained("facebook/dinov2-base").eval()
+        processor, dino_model, _LOCAL_VISION["torch"] = proc, model, _torch
+        path = _finder_test_image()
+        mine = _local_embedding(path)
+        remote = _space_http_embedding(path, budget=60) if EMBED_MODE == "space" else None
+        if remote is not None and float(mine @ remote) < 0.9:
+            _LOCAL_VISION["status"] = "differs from the Space (%.2f); Space stays in use" % float(mine @ remote)
+            processor = dino_model = _LOCAL_VISION["torch"] = None
+        else:
+            _LOCAL_VISION.update(ready=True, status="ready")
+        print("[finder] local model:", _LOCAL_VISION["status"], flush=True)
+    except Exception as e:
+        processor = dino_model = _LOCAL_VISION["torch"] = None
+        _LOCAL_VISION["status"] = f"{type(e).__name__}: {str(e)[:120]}"
+        print("[finder] local model unavailable:", _LOCAL_VISION["status"], flush=True)
+    finally:
+        if path:
+            try: os.remove(path)
+            except OSError: pass
+
+
 def get_embedding(path):
-    if EMBED_MODE in ("space", "hf"):
-        small = None
+    small = None
+    try:
         try:
             small = _prepare_query_image(path)
-            if EMBED_MODE == "space":
-                return _space_dinov2_embedding(small)
-            return _hf_dinov2_embedding(small)
         except Exception as e:
-            print(EMBED_MODE, "embed prep failed:", e)
+            print("[finder] image could not be read:", type(e).__name__, str(e)[:100], flush=True)
+            _HF_LAST_ERROR["msg"] = "this image format could not be read; use a JPG, PNG or WEBP photo"
             return None
-        finally:
-            if small:
-                try: os.remove(small)
-                except OSError: pass
-    try:
-        img    = Image.open(path).convert("RGB")
-        inputs = processor(images=img, return_tensors="pt")
-        with torch.no_grad(): out = dino_model(**inputs)
-        emb = out.last_hidden_state[:,0]
-        emb = emb / emb.norm(dim=-1, keepdim=True)
-        return emb.squeeze().numpy()
-    except Exception: return None
+        if EMBED_MODE == "local" or _LOCAL_VISION["ready"]:
+            try:
+                v = _local_embedding(small)
+                _HF_LAST_ERROR["msg"] = ""
+                return v
+            except Exception as e:
+                _HF_LAST_ERROR["msg"] = f"local model failed: {type(e).__name__}: {str(e)[:100]}"
+                print("[finder]", _HF_LAST_ERROR["msg"], flush=True)
+        if EMBED_MODE == "space":
+            return _space_dinov2_embedding(small)
+        if EMBED_MODE == "hf":
+            return _hf_dinov2_embedding(small)
+        return None
+    finally:
+        if small:
+            try: os.remove(small)
+            except OSError: pass
 
 
 _QUERY_CACHE = {}
@@ -5291,41 +5394,55 @@ def _query_embedding(img_bytes):
     return q
 
 
+_FINDER_INDEX = {"key": None, "exact": {}, "base": {}}
+
+
+def _finder_label_sku(label):
+    """SKU part of an index label such as 'ER-101_GP (2).jpg'."""
+    label = str(label or "").strip().upper()
+    m = re.match(r"^[A-Z0-9]+(?:[-_][A-Z0-9]+)*", label)
+    return m.group(0) if m else base_sku(label)
+
+
+def _finder_lookup(inventory, sku):
+    """Inventory item for a matched label, without scanning every product."""
+    key = (id(inventory), len(inventory), CACHE.get("ts"))
+    idx = _FINDER_INDEX
+    if idx["key"] != key:
+        # Positions, not items: this must not keep an old data build in memory.
+        exact, base = {}, {}
+        for pos, item in enumerate(inventory):
+            code = str(item["sku"]).strip().upper()
+            exact.setdefault(code, pos)
+            base.setdefault(base_sku(code), pos)
+        idx = {"key": key, "exact": exact, "base": base}
+        globals()["_FINDER_INDEX"] = idx
+    code, label = str(sku).strip().upper(), _finder_label_sku(sku)
+    for table, k in (("exact", code), ("exact", label), ("base", base_sku(code)), ("base", base_sku(label))):
+        pos = idx[table].get(k)
+        if pos is not None and pos < len(inventory):
+            return inventory[pos]
+    return None
+
+
 def vision_search(img_bytes, inventory, top_k=10, more_k=0):
     if not AI_READY or db_data is None: return None
     q = _query_embedding(img_bytes)
     if q is None: return None
     sims   = db_data["embeddings"] @ q
-    order  = np.argsort(sims)[::-1]
-    top    = order[:top_k]
-    top_skus   = [db_data["skus"][i] for i in top]
-    top_scores = [float(sims[i]) for i in top]
-    if more_k and more_k > 0:
-        _seen = {str(x).upper() for x in top_skus}
-        _added = 0
-        for _i in order[top_k:top_k + 400]:
-            _sk = db_data["skus"][_i]
-            _key = str(_sk).upper()
-            if _key in _seen: continue
-            _seen.add(_key)
-            top_skus.append(_sk); top_scores.append(float(sims[_i]))
-            _added += 1
-            if _added >= more_k: break
-    by_sku, by_base = {}, {}
-    for it0 in inventory:
-        by_sku.setdefault(it0["sku"].upper(), it0)
-        by_base.setdefault(base_sku(it0["sku"]), it0)
-    out = []
-    _shown = set()
-    for _n, (sku, score) in enumerate(zip(top_skus, top_scores)):
-        m = by_sku.get(str(sku).upper()) or by_base.get(base_sku(sku))
-        _rk = str(m["sku"] if m else sku).upper()
-        if _n >= top_k and _rk in _shown: continue
-        _shown.add(_rk)
+    out, shown = [], set()
+    # Best match first; several photos of one product give one card.
+    for i in np.argsort(sims)[::-1][:top_k + more_k + 400]:
+        if len(out) >= top_k + more_k: break
+        sku, score = db_data["skus"][i], float(sims[i])
+        m = _finder_lookup(inventory, sku)
+        key = str(m["sku"]).upper() if m else _finder_label_sku(sku)
+        if key in shown: continue
+        shown.add(key)
         if m:
-            it = m.copy(); it["confidence"] = round(score*100,1)
+            it = m.copy(); it["confidence"] = round(max(score, 0)*100,1)
         else:
-            it = {"sku":sku,"confidence":round(score*100,1),"inv_stock":0,"inv_wip":0,"total_inv":0,"mrp":0,
+            it = {"sku":sku,"confidence":round(max(score, 0)*100,1),"inv_stock":0,"inv_wip":0,"total_inv":0,"mrp":0,
                   "image_url":"","taxon":"General","plating":"N/A","pack_details":"","sales_entries":[],"total_net_revenue":0,
                   "qty_7d":0,"qty_15d":0,"qty_1m":0,"qty_3m":0,"qty_6m":0,"qty_1y":0,
                   "dispatch_count":0,"first_dispatch_date":"N/A","last_dispatch_date":"N/A",
@@ -8846,7 +8963,7 @@ if(!document.getElementById('lgSubmit').disabled)doLogin()}</script>
         <img id="preview">
       </div>
       <button class="go-btn" id="goBtn" onclick="doVision()" disabled>Scan &amp; Find SKU</button>
-      <div id="finderLoader" style="display:none;text-align:center;padding:22px"><div class="spin"></div>Scanning AI vision model…</div>
+      <div id="finderLoader" style="display:none;text-align:center;padding:22px"><div class="spin"></div><span id="finderLoaderText">Finding similar products…</span></div>
     </div>
     <style id="cn-finder-grid">
 #appRoot #gFinder,#gFinder{display:grid!important;grid-template-columns:repeat(5,minmax(0,1fr))!important;gap:14px!important}
@@ -13100,6 +13217,7 @@ async function beginSalesSheetPush(){
       body:JSON.stringify({push_password:password})
     });
     const result = await response.json().catch(() => ({}));
+    if (response.status === 404) throw new Error('Push to Sheet is not installed: keep sales_sheet_push.py in the same folder as the dashboard file and restart.');
     if (!response.ok || !result.ok) throw new Error(result.error || 'Password verification failed.');
     await exportRO('sheet', password);
   } catch(e) {
@@ -15072,12 +15190,13 @@ function exportRO(fmtType, pushPassword){
 }
 let cnFinderBusy = false;
 function cnShrinkImage(dataUrl){
-  if (String(dataUrl).length < 400000) return Promise.resolve(dataUrl);
+  // The model reads 512px at most; a full camera photo only slows the upload.
+  if (String(dataUrl).length < 250000) return Promise.resolve(dataUrl);
   return new Promise(resolve => {
     const im = new Image();
     im.onload = () => {
       try {
-        const k = Math.min(1, 1024 / Math.max(im.naturalWidth, im.naturalHeight));
+        const k = Math.min(1, 768 / Math.max(im.naturalWidth, im.naturalHeight));
         const c = document.createElement('canvas');
         c.width = Math.max(1, Math.round(im.naturalWidth * k));
         c.height = Math.max(1, Math.round(im.naturalHeight * k));
@@ -15090,6 +15209,33 @@ function cnShrinkImage(dataUrl){
     im.onerror = () => resolve(dataUrl);
     im.src = dataUrl;
   });
+}
+// Shared by the SKU Finder tab and the finder inside Bulk.
+async function cnFinderSearch(dataUrl, more){
+  const lite = Array.isArray(master) && master.length > 0;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 200000);
+  try {
+    const image = await cnShrinkImage(dataUrl);
+    const r = await fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image, more:!!more, lite}), signal: ctrl.signal});
+    let d;
+    try { d = await r.json(); } catch(e) {
+      if (e && e.name === 'AbortError') throw e;
+      throw new Error('The server did not answer correctly (HTTP ' + r.status + '). Please try again.');
+    }
+    if (r.status === 401) throw new Error('Your login has expired. Please sign in again.');
+    if (d.error) throw new Error(d.error);
+    let list = d.results || [];
+    if (lite) {
+      const bySku = new Map(master.map(it => [String(it.sku || '').toUpperCase(), it]));
+      list = list.map(m => { const full = bySku.get(String(m.sku || '').toUpperCase()); return full ? {...full, confidence:m.confidence} : m; });
+    }
+    return {list, loading: !!d.inventory_loading};
+  } catch(e) {
+    if (e && e.name === 'AbortError') throw new Error('AI model is taking too long to respond (it may be waking up from sleep — free server). Please try again in a moment.');
+    if (e instanceof TypeError) throw new Error('Could not reach the dashboard server. Check the internet connection and try again.');
+    throw e;
+  } finally { clearTimeout(timer); }
 }
 function setFinderImage(dataUrl){
   if(cnFinderBusy)return;
@@ -15126,6 +15272,7 @@ function handleFinderDrop(ev){
 }
 function onImg(inp){
   if (inp.files && inp.files[0]) handleFinderFile(inp.files[0]);
+  inp.value = '';
 }
 function handleRepeatUpload(inp){
   const file = inp.files && inp.files[0];
@@ -15195,26 +15342,23 @@ function doVision(){
   if(imgInput)imgInput.disabled=true;if(drop){drop.setAttribute('aria-disabled','true');drop.classList.add('cn-finder-busy');}
   const out = document.getElementById('gFinder'); if (out) out.innerHTML = '';
   _finderAll = []; _finderShown = 0; finderUpdateMoreBtn();
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 240000);
-  cnShrinkImage(imgB64)
-    .then(small => fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image:small, more:true}), signal: ctrl.signal}))
-    .then(r => r.json())
+  const loadText = document.getElementById('finderLoaderText');
+  const began = Date.now();
+  const tick = setInterval(() => {
+    const sec = Math.round((Date.now() - began) / 1000);
+    if (loadText) loadText.textContent = (sec < 15 ? 'Finding similar products… ' : 'Waking up the AI model, the first search can take longer… ') + sec + 's';
+  }, 1000);
+  if (loadText) loadText.textContent = 'Finding similar products…';
+  cnFinderSearch(imgB64, true)
     .then(d => {
-      if (d.error) throw new Error(d.error);
-      _finderAll = d.results || [];
+      _finderAll = d.list;
       _finderShown = Math.min(FINDER_PAGE, _finderAll.length);
       finderRenderResults();
-      if (d.inventory_loading && out) out.insertAdjacentHTML('afterbegin', '<div class="small-note">Sales history is still loading. Images, MRP, stock and WIP come from the product database.</div>');
+      if (d.loading && out) out.insertAdjacentHTML('afterbegin', '<div class="small-note">Sales history is still loading. Images, MRP, stock and WIP come from the product database.</div>');
     })
-    .catch(e => {
-      const msg = (e && e.name === 'AbortError')
-        ? 'AI model is taking too long to respond (it may be waking up from sleep — free server). Please try again in a moment.'
-        : e.message;
-      alert('Error: ' + msg);
-    })
+    .catch(e => { if (out) out.innerHTML = '<div class="no-data">' + escHtml(e.message) + '</div>'; })
     .finally(() => {
-      clearTimeout(timer);
+      clearInterval(tick);
       if (L) L.style.display='none';
       cnFinderBusy=false;if(imgInput)imgInput.disabled=false;if(drop){drop.removeAttribute('aria-disabled');drop.classList.remove('cn-finder-busy');}
       if(btn){btn.disabled=!imgB64;btn.classList.remove('cn-finder-busy');btn.removeAttribute('aria-busy');btn.title='';btn.textContent='Scan & Find SKU';}
@@ -15241,6 +15385,7 @@ function handleBulkFinderDrop(ev){
 }
 function onBulkFinderImg(inp){
   if (inp.files && inp.files[0]) handleBulkFinderFile(inp.files[0]);
+  inp.value = '';
 }
 function handleBulkFinderPaste(ev){
   if (currentTab !== 'bulk') return;
@@ -15255,30 +15400,18 @@ function handleBulkFinderPaste(ev){
 }
 function doBulkVision(){
   if (!bulkFinderImgB64) return;
+  const image = bulkFinderImgB64;
+  const btn = document.getElementById('bulkFinderGoBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Searching…'; }
   // Bulk has its own result area; do not show the SKU Finder loader globally.
-  const L = null;
-  const btn = document.getElementById('bulkFinderGoBtn'); if (btn) btn.disabled = true;
-  const out = document.getElementById('bulkFinderResults'); if (out) out.innerHTML = '';
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 240000);
-  cnShrinkImage(bulkFinderImgB64)
-    .then(small => fetch('/search', {method:'POST', headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}, body: JSON.stringify({image:small}), signal: ctrl.signal}))
-    .then(r => r.json())
+  const out = document.getElementById('bulkFinderResults');
+  if (out) out.innerHTML = '<div class="no-data"><div class="spin"></div>Finding similar products…</div>';
+  cnFinderSearch(image, false)
     .then(d => {
-      if (d.error) throw new Error(d.error);
-      if (out) out.innerHTML = (d.results || []).map(m => mkCard(m, m.total_net_revenue, m.confidence, false)).join('') || '<div class="no-data">No match found</div>';
+      if (out) out.innerHTML = d.list.map(m => mkCard(m, m.total_net_revenue, m.confidence, false)).join('') || '<div class="no-data">No match found</div>';
     })
-    .catch(e => {
-      const msg = (e && e.name === 'AbortError')
-        ? 'AI model is taking too long to respond (it may be waking up from sleep — free server). Please try again in a moment.'
-        : e.message;
-      alert('Error: ' + msg);
-    })
-    .finally(() => {
-      clearTimeout(timer);
-      if (L) L.style.display='none';
-      if (btn) btn.disabled = false;
-    });
+    .catch(e => { if (out) out.innerHTML = '<div class="no-data">' + escHtml(e.message) + '</div>'; })
+    .finally(() => { if (btn) { btn.disabled = false; btn.textContent = 'Scan & Find SKU'; } });
 }
 let _loggedIn = false;
 let _warmPoll = null;
@@ -34870,7 +35003,7 @@ def _fetch_rkh_sku_city_rows(force=False):
                 sku = str(r.get(C_SKU, "") or "").strip()
                 if not sku:
                     continue
-                if df.attrs.get("source_system") == "Supabase cosa.Sales":
+                if str(df.attrs.get("source_system") or "").startswith("Supabase"):
                     raw_city = clean(r.get("Billing Address City"))
                     pin = clean(r.get("Shipping Address Pincode"))
                     state = clean(r.get("Billing Address State")) or (_pincode_to_state(pin) if pin else "")
@@ -34895,7 +35028,7 @@ def _fetch_rkh_sku_city_rows(force=False):
                 revenue = to_num(r.get(C_REV, 0)) if C_REV else 0.0
                 if revenue <= 0 and C_SP:
                     revenue = to_num(r.get(C_SP, 0)) * qty
-                elif revenue > 0 and gross_qty > 0 and qty < gross_qty:
+                elif C_REV != "Net Revenue" and revenue > 0 and gross_qty > 0 and qty < gross_qty:
                     revenue *= qty / gross_qty
                 dt_value = parse_date_any(r.get(C_DATE, "")) if C_DATE else None
                 out.append({
@@ -35002,7 +35135,7 @@ def _fetch_rkh_sku_city_rows(force=False):
                 "pin_names": ("Pincode", "PIN Code"),
             },),
             "date_names": ("Order_Date", "Order Date", "OrderDate"),
-            "revenue_names": ("Net Amount", "LineItem Total", "SellingPrice"),
+            "revenue_names": ("Net Amount", "LineItem Total", "SellingPrice", "Payout to Seller"),
             "revenue_is_net": True,
             "status_names": (),
         },
@@ -35026,7 +35159,7 @@ def _fetch_rkh_sku_city_rows(force=False):
                 },
             ),
             "date_names": ("Order_Date", "Order Date", "OrderDate"),
-            "revenue_names": ("Net Amount", "Final Invoice Amount", "Customer Collected Amount"),
+            "revenue_names": ("Net Amount", "Final Invoice Amount", "Customer Collected Amount", "Payout to Seller"),
             "revenue_is_net": True,
             "status_names": ("OrderStatus", "Order Status"),
         },
@@ -37558,24 +37691,27 @@ def api_vision_status():
         "pkl_mb":       round(os.path.getsize(PKL_FILE)/1e6, 1) if os.path.exists(PKL_FILE) else 0,
         "space_id":     SPACE_ID,
         "skus_indexed": (len(db_data["skus"]) if db_data else 0),
+        "local_model":  _LOCAL_VISION["status"],
+        "index_error":  "" if AI_READY else _VISION_ERROR["msg"],
         "last_embed_error": _HF_LAST_ERROR.get("msg", ""),
     })
 
 
 def _vision_self_test():
+    if EMBED_MODE not in ("hf", "space"):
+        return
+    path = _finder_test_image()
     try:
-        if EMBED_MODE not in ("hf", "space"):
-            return
-        img = Image.new("RGB", (224, 224), (180, 150, 70))
-        p = "/tmp/_selftest.jpg"
-        img.save(p, format="JPEG")
-        v = get_embedding(p)
+        started = time.monotonic()
+        # Always the remote path: this is what keeps the remote model warm.
+        v = _space_http_embedding(path) if EMBED_MODE == "space" else _hf_dinov2_embedding(path)
         if v is not None:
-            print("VISION SELF-TEST: OK — SKU Finder fully working ✔")
+            print(f"[finder] warm-up scan OK in {time.monotonic()-started:.1f}s", flush=True)
         else:
-            print("VISION SELF-TEST FAILED:", _HF_LAST_ERROR.get("msg", "unknown"))
-    except Exception as e:
-        print("VISION SELF-TEST exception:", str(e)[:150])
+            print("[finder] warm-up scan failed:", _HF_LAST_ERROR.get("msg", "unknown"), flush=True)
+    finally:
+        try: os.remove(path)
+        except OSError: pass
 
 
 @app.route("/api/debug")
@@ -37586,90 +37722,80 @@ def api_debug():
     return jsonify(CACHE.get("debug", {}))
 
 
-_FINDER_DETAIL_CACHE = {}
+_FINDER_ROWS = {}
+_FINDER_ROWS_TTL = 600
+_FINDER_DB_POOL = _cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="cn-finder-db")
 
 
-def _enrich_vision_results_from_supabase(results):
-    """Fill cold-start finder cards without waiting for the full sales build."""
-    from urllib.parse import quote
-    def sku_key(value):
-        label = str(value or "").strip().upper()
-        match = re.match(r"^[A-Z0-9]+(?:[-_][A-Z0-9]+)*", label)
-        return match.group(0) if match else base_sku(label)
-    keys = list(dict.fromkeys(
-        sku_key(item.get("sku"))
-        for item in results if item.get("sku")
-    ))
-    if not keys:
-        return
+def _finder_fetch_rows(keys):
+    """Read product rows and remember them, including SKUs that do not exist."""
+    query = """
+    with p as (
+        select distinct on (upper(trim(sku::text)))
+            upper(trim(sku::text)) as sku, image_link, taxon, plating,
+            mrp, product_name
+        from cosa.product_master
+        where upper(trim(sku::text)) = any(%s::text[])
+        order by upper(trim(sku::text)), s_no desc nulls last
+    ), i as (
+        select distinct on (upper(trim(sku_no::text)))
+            upper(trim(sku_no::text)) as sku, inv_stock,
+            blocked_stock, wip_inventory
+        from cosa.inventory_master
+        where upper(trim(sku_no::text)) = any(%s::text[])
+        order by upper(trim(sku_no::text)), synced_at desc nulls last
+    )
+    select coalesce(p.sku, i.sku), p.image_link, p.taxon, p.plating,
+           p.mrp, p.product_name, i.inv_stock, i.blocked_stock,
+           i.wip_inventory
+    from p full join i using (sku)
+    """
+    with _supabase_connect() as db:
+        db.execute("set transaction read only")
+        db.execute("set local statement_timeout='15s'")
+        rows = db.execute(query, (keys, keys)).fetchall()
+    found = {str(r[0]).upper(): r for r in rows}
     now = time.time()
-    missing = [k for k in keys if now - _FINDER_DETAIL_CACHE.get(k, (0, None))[0] > 600]
+    if len(_FINDER_ROWS) > 5000:
+        _FINDER_ROWS.clear()
+    for key in keys:
+        _FINDER_ROWS[key] = (now, found.get(key))
 
-    def fetch():
-        try:
-            query = """
-            with p as (
-                select distinct on (upper(trim(sku::text)))
-                    upper(trim(sku::text)) as sku, image_link, taxon, plating,
-                    mrp, product_name
-                from cosa.product_master
-                where upper(trim(sku::text)) = any(%s::text[])
-                order by upper(trim(sku::text)), s_no desc nulls last
-            ), i as (
-                select distinct on (upper(trim(sku_no::text)))
-                    upper(trim(sku_no::text)) as sku, inv_stock,
-                    blocked_stock, wip_inventory
-                from cosa.inventory_master
-                where upper(trim(sku_no::text)) = any(%s::text[])
-                order by upper(trim(sku_no::text)), synced_at desc nulls last
-            )
-            select coalesce(p.sku, i.sku), p.image_link, p.taxon, p.plating,
-                   p.mrp, p.product_name, i.inv_stock, i.blocked_stock,
-                   i.wip_inventory
-            from p full join i using (sku)
-            """
-            with _supabase_connect() as db:
-                db.execute("set transaction read only")
-                db.execute("set local statement_timeout='20s'")
-                rows = db.execute(query, (missing, missing)).fetchall()
-            got = {str(r[0]).upper(): r for r in rows}
-            for k in missing:
-                _FINDER_DETAIL_CACHE[k] = (time.time(), got.get(k))
-        except Exception as exc:
-            print("Finder product enrichment failed:", str(exc)[:180], flush=True)
 
-    if missing:
-        # A slow database fills the cache for the next search instead of blocking.
-        worker = threading.Thread(target=fetch, daemon=True)
-        worker.start()
-        worker.join(6)
+def _enrich_vision_results_from_supabase(results, wait=8):
+    """Fill cards that are not in the loaded data; matches are never held up for long."""
+    from urllib.parse import quote
+    sku_key = _finder_label_sku
+    cold = [item for item in results if item.get("sku") and item.get("status") == "No Record"]
+    now = time.time()
+    keys = [k for k in dict.fromkeys(sku_key(item["sku"]) for item in cold)
+            if now - _FINDER_ROWS.get(k, (0, None))[0] > _FINDER_ROWS_TTL]
     try:
-        found = {k: _FINDER_DETAIL_CACHE[k][1] for k in keys
-                 if _FINDER_DETAIL_CACHE.get(k, (0, None))[1]}
-        for item in results:
-            sku = sku_key(item.get("sku"))
-            row = found.get(sku)
-            if not row:
-                continue
-            cold = item.get("status") == "No Record"
-            image_url = _normalize_inventory_image_url(row[1])
-            if image_url and not item.get("image_url"):
-                _PRODUCT_IMAGE_URL_BY_SKU[sku] = image_url
-                _PRODUCT_IMAGE_KNOWN_URLS.add(image_url)
-                item["image_url"] = "/api/product-image/" + quote(sku, safe="")
-            if not cold:
-                continue
-            item["taxon"] = str(row[2] or "General")
-            item["plating"] = str(row[3] or "N/A")
-            item["mrp"] = float(row[4] or 0)
-            item["sku_name"] = str(row[5] or "")
-            item["inv_stock"] = float(row[6] or 0)
-            item["blocked_qty"] = float(row[7] or 0)
-            item["inv_wip"] = float(row[8] or 0)
-            item["total_inv"] = item["inv_stock"] + item["inv_wip"]
-            item["status"] = "Stock available" if item["inv_stock"] > 0 else "Out of stock"
+        if keys:
+            _FINDER_DB_POOL.submit(_finder_fetch_rows, keys).result(timeout=wait)
+    except _cf.TimeoutError:
+        print("Finder product lookup is slow; showing matches without it", flush=True)
     except Exception as exc:
         print("Finder product enrichment failed:", str(exc)[:180], flush=True)
+    for item in cold:
+        sku = sku_key(item["sku"])
+        row = _FINDER_ROWS.get(sku, (0, None))[1]
+        if not row:
+            continue
+        image_url = _normalize_inventory_image_url(row[1])
+        if image_url:
+            _PRODUCT_IMAGE_URL_BY_SKU[sku] = image_url
+            _PRODUCT_IMAGE_KNOWN_URLS.add(image_url)
+            item["image_url"] = "/api/product-image/" + quote(sku, safe="")
+        item["taxon"] = str(row[2] or "General")
+        item["plating"] = str(row[3] or "N/A")
+        item["mrp"] = to_num(row[4])
+        item["sku_name"] = str(row[5] or "")
+        item["inv_stock"] = to_int(row[6])
+        item["blocked_qty"] = to_int(row[7])
+        item["inv_wip"] = to_int(row[8])
+        item["total_inv"] = item["inv_stock"] + item["inv_wip"]
+        item["status"] = "Stock available" if item["inv_stock"] > 0 else "Out of stock"
 
 
 @app.route("/search", methods=["POST"])
@@ -37678,50 +37804,51 @@ def search():
     if _role not in ("admin", "employee"):
         return jsonify({"error": "auth required"}), 401
     try:
+        started = time.monotonic()
+        body = request.get_json(silent=True) or {}
+        try:
+            img_bytes = base64.b64decode(str(body.get("image") or "").split(",", 1)[1])
+        except (IndexError, ValueError):
+            img_bytes = b""
+        if not img_bytes:
+            return jsonify({"error": "No photo received. Please choose the image again."}), 400
         if not AI_READY:
             try:
                 init_vision()
             except Exception as _e:
                 print("lazy init_vision failed:", str(_e)[:140])
         if not AI_READY:
-            return jsonify({"error": "AI model not loaded — sku_finder.pkl is missing. Set the PKL_URL env var (Google Drive link) or add the pkl file to the repo."}), 500
-        image_data = request.json["image"]
-        img_bytes  = base64.b64decode(image_data.split(",")[1])
+            return jsonify({"error": "SKU Finder is not ready. " + (_VISION_ERROR["msg"] or "Please try again in a minute.")}), 503
         # Image recognition uses the separate SKU embedding index. Dashboard
         # sales aggregation may still be warming after a restart; enrich with
         # inventory when available and return SKU matches immediately otherwise.
         cached_data = CACHE.get("data")
         comp = cached_data[0] if cached_data else []
-        _want_more = bool((request.json or {}).get("more"))
-        t0 = time.time()
-        if AI_READY:
-            _query_embedding(img_bytes)
-        t1 = time.time()
-        failed = AI_READY and hashlib.sha1(img_bytes).hexdigest() not in _QUERY_CACHE
-        results    = None if failed else vision_search(img_bytes, comp, top_k=10, more_k=(10 if _want_more else 0))
-        t2 = time.time()
-        if results and any(r.get("status") == "No Record" or not r.get("image_url") for r in results):
-            _enrich_vision_results_from_supabase(results)
-        print("[finder] model %.1fs | match %.1fs | details %.1fs | upload %d KB"
-              % (t1 - t0, t2 - t1, time.time() - t2, len(img_bytes) // 1024), flush=True)
-        if results is not None and _role == "employee":
-            results, _ = _employee_view(results, {})
+        results = vision_search(img_bytes, comp, top_k=10, more_k=(10 if body.get("more") else 0))
+        matched = time.monotonic()
         if results is None:
-            why = ""
-            if EMBED_MODE == "space":
-                why = _HF_LAST_ERROR.get("msg", "")
-                if why:
-                    why += " — check whether the Space is running: open your Space on huggingface.co."
+            why = _HF_LAST_ERROR.get("msg", "")
+            if "image format" in why:
+                return jsonify({"error": "Photo problem: " + why + "."}), 400
+            if why and EMBED_MODE == "space":
+                why += " — check whether the Space is running: open your Space on huggingface.co."
             elif EMBED_MODE == "hf":
-                why = _HF_LAST_ERROR.get("msg", "")
                 if "404" in why:
                     why += " — this model isn't available as serverless on HF; upgrade to a standard tier and use full requirements."
                 elif "401" in why or "403" in why:
                     why += " — HF_TOKEN is invalid/expired; generate a new token on huggingface.co."
-            return jsonify({"error": ("Embedding failed" + (": " + why if why else ""))[:400]}), 500
+            return jsonify({"error": ("Image model did not answer" + (": " + why if why else ""))[:400]}), 502
+        if body.get("lite"):
+            # The page already holds the sales history of these products.
+            results = [{k: v for k, v in r.items() if not isinstance(v, (list, dict))} for r in results]
+        _enrich_vision_results_from_supabase(results, wait=(3 if comp else 8))
+        if _role == "employee":
+            results, _ = _employee_view(results, {})
+        print(f"[finder] model {matched-started:.1f}s, product details {time.monotonic()-matched:.1f}s", flush=True)
         return jsonify({"results": results, "inventory_loading": cached_data is None})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        print("[finder] search failed:", type(e).__name__, str(e)[:160], flush=True)
+        return jsonify({"error": "Search failed: " + str(e)[:200]}), 500
 CLIP_INDEX_FILE = "clip_index.pkl"
 CLIP_MODEL_NAME = "openai/clip-vit-base-patch32"
 _CLIP = {"model": None, "processor": None, "index": None, "building": False,
@@ -39301,17 +39428,11 @@ def _start_background_threads():
         def _prepare_vision():
             try:
                 init_vision()
-                if AI_READY and EMBED_MODE == "space":
-                    buf = io.BytesIO()
-                    Image.new("RGB", (64, 64), (255, 255, 255)).save(buf, format="JPEG")
-                    t0 = time.time()
-                    ok = _query_embedding(buf.getvalue()) is not None
-                    print("[finder] model warm-up %s in %.1fs" % ("ok" if ok else "failed", time.time() - t0), flush=True)
             except Exception as e:
                 print("vision init skipped:", str(e)[:120])
+            threading.Thread(target=_space_keep_awake, daemon=True).start()
+            _load_local_vision()
         threading.Thread(target=_prepare_vision, daemon=True).start()
-    if SPACE_ID:
-        threading.Thread(target=_space_keep_awake, daemon=True).start()
     _wstage("starting", "Dashboard server initialized; starting background data loader.")
     threading.Thread(target=_warmup_and_refresh_loop, daemon=True).start()
     try:
