@@ -506,7 +506,9 @@ _SUPABASE_TARGET_SOURCE = "supabase://targets"
 _SUPABASE_FRAME_CACHE = {}
 _SUPABASE_FRAME_CACHE_TS = 0.0
 _SUPABASE_BUILD_FRAMES = None
-_SUPABASE_FRAME_TTL = max(30, int(os.environ.get("SUPABASE_FRAME_TTL_SECONDS", "600")))
+# The full sales history is replaced by each dashboard refresh. A short lifetime
+# made any tab opened later read the whole table again.
+_SUPABASE_FRAME_TTL = max(30, int(os.environ.get("SUPABASE_FRAME_TTL_SECONDS", str(12 * 3600))))
 _SUPABASE_FRAME_LOCK = threading.Lock()
 
 def _supabase_secret(*names):
@@ -565,6 +567,8 @@ def _load_supabase_core_frames_impl(force=False, view_workers=2):
     global _SUPABASE_FRAME_CACHE, _SUPABASE_FRAME_CACHE_TS
     if not force and _SUPABASE_FRAME_CACHE and time.time() - _SUPABASE_FRAME_CACHE_TS < _SUPABASE_FRAME_TTL:
         return _SUPABASE_FRAME_CACHE
+    # Never hold the expired copy and its replacement in memory together.
+    _SUPABASE_FRAME_CACHE = {}
     sql = """
     select dispatch_date, order_date, fy_year,
            coalesce(nullif(bundle_sku_code::text,''),sku_no::text) sku,
@@ -828,7 +832,7 @@ def _load_supabase_core_frames_impl(force=False, view_workers=2):
 _SUPABASE_INV_CACHE = None
 _SUPABASE_INV_TS = 0.0
 _SUPABASE_INV_LOCK = threading.Lock()
-_SUPABASE_INV_TTL = 20
+_SUPABASE_INV_TTL = 45
 
 def _supabase_inventory_frame(force=False, report_progress=False):
     global _SUPABASE_INV_CACHE, _SUPABASE_INV_TS
@@ -1372,7 +1376,7 @@ def _patch_cn_catalog_into_cached_data():
         return False
     changed = False
     try:
-        with _DATA_LOCK:
+        with _DATA_LOCK, _ITEMS_LOCK:
             data = CACHE.get("data")
             if not data or not data[0]:
                 return False
@@ -2214,10 +2218,11 @@ def _fetch_inventory_fresh():
 
 _WEBSITE_DB_FRAME = {"frame": None, "ts": 0}
 _WEBSITE_DB_LOCK = threading.Lock()
+_WEBSITE_DB_TTL = max(60, int(os.environ.get("WEBSITE_DB_TTL_SECONDS", "1800")))
 
 def _website_database_frame():
     with _WEBSITE_DB_LOCK:
-        if _WEBSITE_DB_FRAME["frame"] is not None and time.time() - _WEBSITE_DB_FRAME["ts"] < 300:
+        if _WEBSITE_DB_FRAME["frame"] is not None and time.time() - _WEBSITE_DB_FRAME["ts"] < _WEBSITE_DB_TTL:
             return _WEBSITE_DB_FRAME["frame"].copy()
         with _supabase_connect() as db:
             db.execute("set transaction read only")
@@ -3044,7 +3049,34 @@ def _load_channel_order_events(inv_skus_map, dbg):
     }
     return compact, reporting_order_sets, product_price_compact, marketplace_returns_payment_summary, marketplace_return_payment_daily
 _DATA_LOCK = threading.Lock()
+# Taken after _DATA_LOCK, never before: guards items while they are written out or patched.
+_ITEMS_LOCK = threading.Lock()
+_REFRESH = {"busy": False, "queued": False, "error": "", "finished": 0.0}
+_REFRESH_LOCK = threading.Lock()
+# A second Refresh click inside this window gets the data that was just loaded.
+MANUAL_REFRESH_GAP = max(30, int(os.environ.get("MANUAL_REFRESH_GAP_SECONDS", "180") or 180))
 _DF_REFS = {}
+
+
+def _request_refresh():
+    """Start one shared background refresh. False when the data is already recent."""
+    with _REFRESH_LOCK:
+        if _REFRESH["busy"] or _REFRESH["queued"]:
+            return True
+        if time.time() - max(CACHE.get("ts", 0), _REFRESH["finished"]) < MANUAL_REFRESH_GAP:
+            return False
+        _REFRESH.update(queued=True, error="")
+    def run():
+        try:
+            get_data(True)
+            _prebuild_role_responses()
+            _wstage("ready", "Ready")
+        except Exception as exc:
+            print("Manual refresh failed:", type(exc).__name__, str(exc)[:140], flush=True)
+        finally:
+            _REFRESH["queued"] = False
+    threading.Thread(target=run, daemon=True, name="cn-manual-refresh").start()
+    return True
 
 
 def _df_chunks(df, size=4000):
@@ -3131,10 +3163,12 @@ def get_data(force=False):
             if CACHE["data"] and (not force or CACHE["ts"] >= requested_at):
                 return CACHE["data"]
         _DATA_LOCK.acquire()
+    _REFRESH.update(busy=True, error="")
     try:
         _prev = CACHE.get("data")
         try:
             _old_ts = CACHE["ts"]
+            _WEBSITE_DB_FRAME["ts"] = 0
             # The previous full Supabase frames are larger than the dashboard
             # snapshot. Release them before allocating the next full read.
             with _SUPABASE_FRAME_LOCK:
@@ -3149,8 +3183,11 @@ def get_data(force=False):
                 raise RuntimeError("Refresh did not publish a new snapshot")
             if CACHE["ts"] != _old_ts:
                 _save_snapshot()
+                if _WARMUP.get("stage") == "error":
+                    _wstage("ready", "Ready")
         except Exception:
             CACHE["data"] = _prev
+            _REFRESH["error"] = "Refresh failed; the earlier data is still shown."
             _wstage("error", "Refresh failed; previously loaded data has not been replaced.")
             raise
         finally:
@@ -3161,6 +3198,7 @@ def get_data(force=False):
         _free_dataframes()
         return result
     finally:
+        _REFRESH.update(busy=False, finished=time.time())
         _DATA_LOCK.release()
 
 
@@ -4755,9 +4793,10 @@ def _refresh_data():
     CACHE = _next_cache
     print(f"[perf] Data processing complete in {time.monotonic()-_perf_started:.1f}s", flush=True)
     return CACHE["data"]
-_LIVE_INV = {"ver": 1, "ts": 0.0, "cur": {}, "chg": {}, "err": ""}
+# Starts from the clock so a browser that was open across a restart still sees new versions.
+_LIVE_INV = {"ver": int(time.time()), "ts": 0.0, "cur": {}, "chg": {}, "err": ""}
 _LIVE_INV_GATE = threading.Lock()
-_LIVE_INV_MIN_GAP = max(5, int(os.environ.get("LIVE_INV_MIN_GAP", "12") or 12))
+_LIVE_INV_MIN_GAP = max(5, int(os.environ.get("LIVE_INV_MIN_GAP", "60") or 60))
 _LIVE_INV_RAW = ("inv_stock", "inv_stock_3p", "inv_wip", "wh_wip", "inv_wip_website",
                  "inv_wip_designer", "inv_wip_customer", "inv_wip_customize", "inv_wip_sor", "blocked_qty")
 _LIVE_INV_OUT = _LIVE_INV_RAW + ("total_inv", "reorder_qty", "status", "alert_flags", "best_channel",
@@ -4898,6 +4937,7 @@ def live_inventory_sync(force=False):
             return False
         if not _DATA_LOCK.acquire(blocking=False):
             return False
+        _ITEMS_LOCK.acquire()
         try:
             data = CACHE.get("data")
             if not data or not data[0]:
@@ -4946,11 +4986,12 @@ def live_inventory_sync(force=False):
                         ch["inv_wip_customize"] = int(src_it.get("inv_wip_customize") or 0)
                         ch["blocked_qty"] = int(src_it.get("blocked_qty") or 0)
                         ch["reorder_qty"] = src_it.get("reorder_qty", 0)
+                # The saved full response stays valid: it names its own version and
+                # each browser asks for the stock changes made after that version.
                 _LIVE_INV["ver"] = newver
-                with _RESP_LOCK:
-                    _RESP_CACHE.clear()
                 changed = True
         finally:
+            _ITEMS_LOCK.release()
             _DATA_LOCK.release()
     except Exception as e:
         print("live inventory sync error:", str(e)[:140])
@@ -12016,7 +12057,7 @@ const MENU_TAB_META = {
 function _menuTabAllowedForRole(item){
   const id = String(item?.id || '');
   const employee = LOGIN_ROLE === 'employee';
-  if (employee) return !['m2','m7','m12','m21'].includes(id);
+  if (employee) return !['m2','m7','m12','m17','m21'].includes(id);
   return id !== 'm11';
 }
 // Fast client-side fuzzy matching for the menu. It accepts typos and
@@ -13373,6 +13414,12 @@ function loadData(force){
     .then(r => { if (r.status === 401) { cnSessionInvalid('Session expired — sign in again using the public HTTPS link.'); throw new Error('Session expired — please sign in again.'); } return r; })
     .then(r => {
       fromSaved = !!r.cnSaved;
+      if (r.status === 202 && force === true && master && master.length) {
+        clearTimeout(timer);
+        _dataLoadBusy = false;
+        if (L) L.innerHTML = '<div class="spin"></div>Fetching fresh data in the background. You can keep working.';
+        return r.json().then(d => { cnWaitForRefresh(d.data_ts || 0); return null; });
+      }
       if (r.status === 202) {
         clearTimeout(timer);
         _dataLoadBusy = false;
@@ -13387,7 +13434,15 @@ function loadData(force){
         return null;
       }
       if (!r.ok) return r.json().catch(()=>({})).then(e=>{throw new Error(e.error||('Server returned HTTP '+r.status))});
-      return r.json();
+      const tag = r.cnTag || r.headers.get('ETag') || '';
+      if (background && tag && tag === window._cnDataTag && master && master.length) {
+        // Same data as already shown: skip parsing and redrawing all of it.
+        clearTimeout(timer); _dataLoadBusy = false;
+        setTimeout(_liveInvPoll, 300);
+        if (r.body) r.body.cancel().catch(()=>{});
+        return null;
+      }
+      return r.json().then(d => { window._cnDataTag = tag; return d; });
     })
     .then(d => {
       if (d === null) return;
@@ -13487,6 +13542,7 @@ function loadData(force){
       _dataLoadBusy = false;
       showTab(background ? (currentTab || 'home') : (refreshTab || 'home'));
       if (fromSaved) setTimeout(() => loadData('bg'), 300);
+      else setTimeout(_liveInvPoll, 1500);
     })
     .catch(err => {
       clearTimeout(timer);
@@ -15420,6 +15476,28 @@ let _dataLoadBusy = false;
 const CN_CACHE = 'cn-dashboard-data-v1';
 const CN_CACHE_MAX_MS = 24 * 3600 * 1000;
 let _cnCacheTried = false;
+let _cnRefreshWait = null;
+// The server refreshes in the background; the page stays usable until the new data is ready.
+function cnWaitForRefresh(since){
+  if (_cnRefreshWait) return;
+  const began = Date.now();
+  const finish = message => {
+    clearInterval(_cnRefreshWait); _cnRefreshWait = null; stopWarmupPoll();
+    const L = document.getElementById('loader');
+    if (!L) return;
+    if (!message) { L.style.display = 'none'; return; }
+    L.style.display = 'block'; L.textContent = message;
+    setTimeout(() => { if (L.textContent === message) L.style.display = 'none'; }, 8000);
+  };
+  _cnRefreshWait = setInterval(async () => {
+    try {
+      const d = await (await fetch('/api/warmup-status', {headers:{'ngrok-skip-browser-warning':'true'}})).json();
+      if (Number(d.data_ts) > Number(since)) { if (d.refreshing) return; finish(''); loadData('bg'); }
+      else if (!d.refreshing) finish(d.refresh_error || 'The refresh did not finish. The earlier data is still shown.');
+      else if (Date.now() - began > 1200000) finish('The refresh is taking too long. The earlier data is still shown.');
+    } catch(e){}
+  }, 4000);
+}
 function cnCacheKey(){ return '/__cn_saved_data?role=' + encodeURIComponent(LOGIN_ROLE || 'admin'); }
 async function cnCacheClear(){ try { await caches.delete(CN_CACHE); } catch(e){} }
 async function cnDataResponse(url, options, useSaved){
@@ -15430,6 +15508,7 @@ async function cnDataResponse(url, options, useSaved){
       if (hit && Date.now() - Number(hit.headers.get('x-cn-saved') || 0) < CN_CACHE_MAX_MS) {
         const r = new Response(hit.body, {status:200});
         r.cnSaved = true;
+        r.cnTag = hit.headers.get('x-cn-tag') || '';
         return r;
       }
     } catch(e){}
@@ -15437,8 +15516,10 @@ async function cnDataResponse(url, options, useSaved){
   const r = await fetch(url, options);
   if (r.status === 200) {
     try {
+      const tag = r.headers.get('ETag') || '';
+      if (tag && tag === window._cnDataTag) return r;
       const copy = r.clone(), key = cnCacheKey();
-      copy.blob().then(async body => (await caches.open(CN_CACHE)).put(key, new Response(body, {headers:{'x-cn-saved':String(Date.now())}}))).catch(()=>{});
+      copy.blob().then(async body => (await caches.open(CN_CACHE)).put(key, new Response(body, {headers:{'x-cn-saved':String(Date.now()), 'x-cn-tag':r.headers.get('ETag') || ''}}))).catch(()=>{});
     } catch(e){}
   }
   return r;
@@ -15537,7 +15618,7 @@ document.addEventListener('DOMContentLoaded', restoreLoginSession);
 function applyRoleUI(){
   const isEmployee = LOGIN_ROLE === 'employee';
   document.body.classList.toggle('role-employee', isEmployee);
-  const hideIds = ['m2','t1','m7'];
+  const hideIds = ['m2','t1','m7','m17'];
   hideIds.forEach(id => { const el = document.getElementById(id); if (el) el.style.display = isEmployee ? 'none' : ''; });
   const helpBtn = document.getElementById('m11');
   if (helpBtn) helpBtn.style.display = isEmployee ? '' : 'none';
@@ -20597,7 +20678,7 @@ window.loadProduction = loadProduction; window.exportProduction = exportProducti
 window.resetProduction = resetProduction; window.prodSearchDebounced = prodSearchDebounced;
 let _arData = null;
 let _arFetchController = null;
-const AR_AUTO_REFRESH_MS = 60000;
+const AR_AUTO_REFRESH_MS = 600000;
 function _arTimeLabel(iso){
   if (!iso) return '—';
   try {
@@ -20644,7 +20725,7 @@ function renderAtRisk(){
   const freshness = document.getElementById('arFreshnessText');
   const d = _arData; if (!host || !d) return;
   if (freshness) {
-    freshness.textContent = `Live · ${d.date_basis || 'Order Date'} · checked ${_arTimeLabel(d.checked_at)} · source synced ${_arTimeLabel(d.source_updated_at)} · every 60 sec`;
+    freshness.textContent = `Live · ${d.date_basis || 'Order Date'} · checked ${_arTimeLabel(d.checked_at)} · source synced ${_arTimeLabel(d.source_updated_at)} · every 10 min`;
   }
   const emp = (LOGIN_ROLE === 'employee');
   if (sumHost){
@@ -20683,7 +20764,7 @@ function exportAtRisk(){
 }
 window.loadAtRisk = loadAtRisk; window.renderAtRisk = renderAtRisk; window.exportAtRisk = exportAtRisk;
 setInterval(() => {
-  if (_loggedIn && currentTab === 'atrisk' && !_arFetchController) loadAtRisk(false, true);
+  if (_loggedIn && !document.hidden && currentTab === 'atrisk' && !_arFetchController) loadAtRisk(false, true);
 }, AR_AUTO_REFRESH_MS);
 let _taxonData = null; let _txTypesFilled = false;
 function initTaxonTypeChecks(){
@@ -23824,7 +23905,7 @@ let _planData = null;
 let _planLoadedAt = 0;
 let _planRequestId = 0;
 let _planController = null;
-const _planBrowserTtlMs = 30000;
+const _planBrowserTtlMs = 180000;
 function loadPaymentsPlanning(force){
   const host = document.getElementById('planContent');
   if (!host) return;
@@ -23872,7 +23953,7 @@ setInterval(() => {
   if (!document.hidden && view && view.getClientRects().length && !_planController){
     loadPaymentsPlanning(false);
   }
-}, 60000);
+}, 300000);
 function renderPaymentsPlanning(){
   const host = document.getElementById('planContent');
   const d = _planData;
@@ -24997,7 +25078,7 @@ async function exportWebsiteOosExcel(){
     document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1500);
   }catch(e){alert('Excel export failed: '+(e?.message||e));}
 }
-setInterval(()=>{if(currentTab==='weboos'&&document.visibilityState==='visible'&&!_websiteOosLoading){loadWebsiteOos(true);}},300000);
+setInterval(()=>{if(currentTab==='weboos'&&document.visibilityState==='visible'&&!_websiteOosLoading){loadWebsiteOos(true);}},900000);
 window.loadWebsiteOos=loadWebsiteOos;window.renderWebsiteOos=renderWebsiteOos;window.resetWebsiteOosFilters=resetWebsiteOosFilters;window.websiteOosApply_d=websiteOosApply_d;window.exportWebsiteOosExcel=exportWebsiteOosExcel;
 function _dlCsv(headers, rows, name){
   { const aug=augmentExportWithCnName(headers,rows); headers=aug.headers; rows=aug.rows; }
@@ -25061,7 +25142,7 @@ function dismissHelp(id){
 }
 window.renderHelpQueries = renderHelpQueries; window.dismissHelp = dismissHelp;
 setInterval(() => {
-  if (LOGIN_ROLE === 'admin' && currentTab === 'home' && document.getElementById('helpQueriesBox')) {
+  if (LOGIN_ROLE === 'admin' && !document.hidden && currentTab === 'home' && document.getElementById('helpQueriesBox')) {
     try { renderHelpQueries(); } catch(e){}
   }
 }, 60000);
@@ -26396,7 +26477,7 @@ const __origShowTab = showTab;
 showTab = function(t){
   if (t === 'marketplaces' || t === 'smart' || t === 'insights' || t === 'stockstatus') t = 'home';
   if (t === 'anomaly') t = 'salesanomaly';
-  if (LOGIN_ROLE === 'employee' && (t === 'matrix' || t === 'marketplaces' || t === 'discount' || t === 'bulk')) t = 'home';
+  if (LOGIN_ROLE === 'employee' && (t === 'matrix' || t === 'marketplaces' || t === 'discount' || t === 'bulk' || t === 'payments')) t = 'home';
   if (LOGIN_ROLE === 'admin' && t === 'help') t = 'home';
   const map = {
     home: {id: 'vHome', btn: 'm1'},
@@ -27626,8 +27707,27 @@ showTab = function(t){
   return r;
 };
 document.addEventListener('DOMContentLoaded', () => { try { cnxMenuSyncGroups(true); } catch(e) {} });
+// These tabs draw their tables again each time they open. Leaving old tables in the
+// page let it grow to hundreds of thousands of elements until the browser crashed.
+const CN_REDRAWN_VIEWS = {matrix:'vMatrix',repeat:'vRepeat',consumerrepeat:'vConsumerRepeat',returns:'vReturns',webreturns:'vWebsiteReturns',discount:'vDiscount',production:'vProduction',wipreceive:'vWipReceive',ramyana:'vRamyana',webtop50:'vWebTop50',saleshistory:'vSalesHistory',atrisk:'vAtrisk',taxon:'vTaxon',rakhi:'vRakhi',salescomparison:'vSalesComparison',oos:'vOos',repeatplanner:'vRepeatPlanner',comborisk:'vComboRisk',operations:'vOperations',smartops:'vSmartOps',opportunity:'vOpportunity',salesanomaly:'vSalesAnomaly',concentration:'vConcentration',demandpatterns:'vDemandPatterns',ooslost:'vOosLost'};
+function cnReleaseHiddenTables(){
+  Object.entries(CN_REDRAWN_VIEWS).forEach(([tab, id]) => {
+    if (tab === currentTab) return;
+    const view = document.getElementById(id);
+    if (!view || view.style.display !== 'none') return;
+    view.querySelectorAll('tbody').forEach(body => { if (body.rows.length > 25) body.replaceChildren(); });
+  });
+}
+const __origShowTabRelease = showTab;
+showTab = function(){
+  const r = __origShowTabRelease.apply(this, arguments);
+  setTimeout(cnReleaseHiddenTables, 60);
+  return r;
+};
 let _liveInvVer = 0, _liveInvIdx = null, _liveInvIdxFor = null, _liveInvBusy = false, _liveInvPending = false;
-const LIVE_INV_POLL_MS = 20000;
+const LIVE_INV_POLL_MS = 60000;
+const LIVE_INV_REDRAW_MS = 180000;
+let _liveInvDrawnAt = 0;
 function _liveInvBuildIdx(){
   const idx = {};
   (master || []).forEach(it => {
@@ -27678,6 +27778,9 @@ function _liveInvRerender(){
   try {
     if (t === 'finder') { if (_finderAll && _finderAll.length) finderRenderResults(); return; }
     if (t === 'skudetails') { if (typeof currentSdSku !== 'undefined' && currentSdSku) renderSkuDetails(currentSdSku); return; }
+    // New stock is already in memory; redrawing a large table each minute only makes the page stall.
+    if (Date.now() - _liveInvDrawnAt < LIVE_INV_REDRAW_MS) { _liveInvPending = true; return; }
+    _liveInvDrawnAt = Date.now();
     if (t === 'wipreceive') { loadWipReceive(false); return; }
     showTab(t);
   } catch(e) { console.error('live inventory re-render', e); }
@@ -27931,7 +28034,10 @@ if (['repeat','matrix'].includes(t.key) && !view.querySelector('.cn-dispatch-bas
 const crumb=byId('appBarSub');if(crumb)crumb.textContent=(t.group==='Ungrouped'?'Workspace':t.group)+' / '+t.label;
 updateLiveTag(t);}
 function updateLiveTag(t){const e=byId('cnLiveTag'+t.key);if(e)e.hidden=true}
-const originalFetch=window.fetch.bind(window);window.fetch=function(...args){return originalFetch(...args).then(response=>{try{const path=new URL(typeof args[0]==='string'?args[0]:args[0].url,location.href).pathname;for(const key of ['website-returns','website-oos','live-inventory'])if(response.ok&&path==='/api/'+key){stamp[key]=new Date();updateLiveTag(activeMeta())}}catch(e){}return response})}
+const originalFetch=window.fetch.bind(window);
+// A short "busy" answer to a read is retried quietly, after the wait the server asks for.
+async function politeFetch(args,tries=0){const r=await originalFetch(...args);const method=String((args[1]&&args[1].method)||(args[0]&&args[0].method)||'GET').toUpperCase();const wait=Number(r.headers.get('Retry-After'));if(tries>1||method!=='GET'||(r.status!==429&&r.status!==503)||!(wait>0&&wait<=20))return r;await new Promise(done=>setTimeout(done,wait*1000+Math.random()*4000*(tries+1)));return politeFetch(args,tries+1)}
+window.fetch=function(...args){return politeFetch(args).then(response=>{try{const path=new URL(typeof args[0]==='string'?args[0]:args[0].url,location.href).pathname;for(const key of ['website-returns','website-oos','live-inventory'])if(response.ok&&path==='/api/'+key){stamp[key]=new Date();updateLiveTag(activeMeta())}}catch(e){}return response})}
 function installActions(view,t){const head=view.querySelector(':scope > .cn-page-heading .cn-page-actions');if(!head||head.dataset.actions)return;head.dataset.actions='1';const orig=Array.from(view.querySelectorAll('button[onclick]')).filter(b=>!b.closest('.cn-page-heading,.cn-filter-drawer,table')&&/export|download|refresh|print/i.test(b.textContent.trim()));orig.slice(0,4).filter((b,i,a)=>a.findIndex(x=>x.textContent.trim()===b.textContent.trim())===i).forEach(b=>{const cl=btn(b.textContent.trim(),()=>b.click());head.append(cl)})}
 function rowsOf(table){return Array.from(table.tBodies||[]).flatMap(b=>Array.from(b.rows)).filter(r=>r.cells.length&&!r.hidden&&r.style.display!=='none'&&!(r.cells.length===1&&r.cells[0].colSpan>1))}
 function updateTable(table,state){const rows=rowsOf(table);if(state.firstRow!==rows[0]||state.lastRow!==rows[rows.length-1]||state.rowLength!==rows.length){state.page=0;state.firstRow=rows[0];state.lastRow=rows[rows.length-1];state.rowLength=rows.length}const pageSize=state.pageSize, max=Math.max(1,Math.ceil(rows.length/pageSize));state.page=Math.max(0,Math.min(state.page,max-1));rows.forEach((r,i)=>r.classList.toggle('cn-page-hidden',!state.externalPaging&&rows.length>pageSize&&(i<state.page*pageSize||i>=(state.page+1)*pageSize)));state.count.textContent=rows.length.toLocaleString('en-IN')+' loaded rows';state.pageLabel.textContent=state.externalPaging?'Existing pagination':(state.page+1)+' / '+max;state.prev.disabled=state.externalPaging||state.page===0;state.next.disabled=state.externalPaging||state.page>=max-1;}
@@ -28062,6 +28168,58 @@ def _auth_guard():
         if (p.startswith("/api/payments") or p.startswith("/api/daily_revenue_glimpse")
                 or p.startswith("/api/daily_target_report")):
             return jsonify({"error": "Financial report restricted to administrators."}), 403
+
+
+# Requests allowed per minute and in one burst, for each signed-in browser.
+# Offices share one address and one login, so neither of those is the key.
+_RATE_RULES = {"image": (3000, 1500), "export": (20, 12), "search": (20, 6), "api": (240, 90), "visitor": (300, 120)}
+_RATE_ON = os.environ.get("RATE_LIMIT", "1") != "0"
+_RATE_BUCKETS = {}
+_RATE_LOCK = threading.Lock()
+
+
+def _rate_kind(path):
+    if path in ("/healthz", "/api/health", "/api/warmup-status", "/favicon.ico", "/favicon.svg"):
+        return None
+    if path.startswith("/api/product-image/") or path == "/api/img-proxy":
+        return "image"
+    if not session.get("role"):
+        return "visitor"
+    if path in ("/search", "/api/smart-search", "/api/smart-index"):
+        return "search"
+    if "export" in path or path in ("/api/upload-report", "/api/bulk-combo-upload"):
+        return "export"
+    return "api"
+
+
+@app.before_request
+def _rate_guard():
+    if not _RATE_ON or request.method == "OPTIONS":
+        return None
+    kind = _rate_kind(request.path or "")
+    if kind is None:
+        return None
+    per_minute, burst = _RATE_RULES[kind]
+    who = session.get("sid") if session.get("role") else None
+    key = (kind, who or request.remote_addr or "?")
+    now = time.monotonic()
+    with _RATE_LOCK:
+        if len(_RATE_BUCKETS) > 5000:
+            for k in [k for k, (_, t) in _RATE_BUCKETS.items() if now - t > 120]:
+                _RATE_BUCKETS.pop(k, None)
+        tokens, last = _RATE_BUCKETS.get(key, (burst, now))
+        tokens = min(burst, tokens + (now - last) * per_minute / 60)
+        allowed = tokens >= 1
+        _RATE_BUCKETS[key] = (tokens - 1 if allowed else tokens, now)
+    if allowed:
+        return None
+    wait = max(1, int((1 - tokens) * 60 / per_minute + 0.999))
+    resp = jsonify({"error": f"Too many requests. Please wait {wait} seconds and try again."})
+    resp.status_code = 429
+    resp.headers["Retry-After"] = str(wait)
+    return resp
+
+
 _FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f0d060"/><stop offset="1" stop-color="#b8960c"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="#1a1610"/><rect x="3" y="3" width="58" height="58" rx="11" fill="none" stroke="url(#g)" stroke-width="2"/><text x="32" y="43" text-anchor="middle" font-family="Georgia,Times New Roman,serif" font-weight="700" font-size="28" fill="url(#g)">CN</text></svg>"""
 
 
@@ -28123,6 +28281,7 @@ def api_login():
         session["expires_at"] = time.time() + 24 * 60 * 60
         session["role"] = rec[1]
         session["user"] = u
+        session["sid"] = uuid.uuid4().hex[:16]
         session["remember"] = remember
         session.modified = True
         return jsonify({"ok": True, "role": rec[1], "remember": remember, "expires_at": session["expires_at"]})
@@ -28149,7 +28308,7 @@ def api_logout():
 @app.after_request
 def add_headers(resp):
     if (session.get("role") == "employee" and request.path != "/api/data"
-            and resp.is_json and resp.status_code == 200 and not resp.direct_passthrough):
+            and not getattr(resp, "cn_final", False) and resp.is_json and resp.status_code == 200 and not resp.direct_passthrough):
         data = resp.get_json(silent=True)
         if data is not None:
             resp.set_data(app.json.dumps(_employee_redact(data)))
@@ -28475,66 +28634,55 @@ def _json_safe_nonfinite(value):
         return [_json_safe_nonfinite(v) for v in value]
     return value
 
-def _json_payload_gzip(payload, _sanitized=False):
-    if (not LOW_MEMORY_MODE or os.environ.get("CN_FAST_JSON","0") == "1") and _orjson_mod is not None:
+def _json_piece(value):
+    if _orjson_mod is not None:
         try:
-            raw = _orjson_mod.dumps(
-                payload,
-                option=getattr(_orjson_mod, "OPT_SERIALIZE_NUMPY", 0),
-                default=lambda obj: str(obj),
-            )
-            try:
-                return _gzip_mod.compress(raw, compresslevel=2, mtime=0)
-            finally:
-                del raw
+            return _orjson_mod.dumps(value, option=_orjson_mod.OPT_SERIALIZE_NUMPY | _orjson_mod.OPT_NON_STR_KEYS, default=str)
         except Exception:
             pass
-    out = io.BytesIO()
-    encoder = json.JSONEncoder(
-        ensure_ascii=False, separators=(",", ":"), default=str, allow_nan=False
-    )
     try:
-        with _gzip_mod.GzipFile(fileobj=out, mode="wb", compresslevel=1, mtime=0) as zf:
-            batch = []
-            batch_size = 0
-            for chunk in encoder.iterencode(payload):
-                b = chunk.encode("utf-8")
-                batch.append(b)
-                batch_size += len(b)
-                if batch_size >= 64 * 1024:
-                    zf.write(b"".join(batch))
-                    batch.clear()
-                    batch_size = 0
-            if batch:
-                zf.write(b"".join(batch))
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str, allow_nan=False)
     except ValueError:
-        if _sanitized:
-            raise
-        return _json_payload_gzip(_json_safe_nonfinite(payload), _sanitized=True)
+        text = json.dumps(_json_safe_nonfinite(value), ensure_ascii=False, separators=(",", ":"), default=str, allow_nan=False)
+    return text.encode("utf-8")
+
+
+def _json_payload_gzip(payload, items, redact=False):
+    """Compress one product at a time; the whole text is several times the data size."""
+    out = io.BytesIO()
+    with _gzip_mod.GzipFile(fileobj=out, mode="wb", compresslevel=2, mtime=0) as zf:
+        zf.write(b'{"inventory":[')
+        for n, item in enumerate(items):
+            if n:
+                zf.write(b",")
+            zf.write(_json_piece(_employee_redact(item) if redact else item))
+        zf.write(b"],")
+        zf.write(_json_piece(payload)[1:])
     return out.getvalue()
 
 
 def _build_role_gz(role, force=False):
-    if not force and CACHE.get("data") is not None:
-        # Previously served, role-specific immutable gzip is safe even during a refresh.
-        key = (role, CACHE["ts"], int(_LIVE_INV["ver"]))
+    """(compressed response, etag) for a role; built once per data refresh."""
+    if force or CACHE.get("data") is None:
+        get_data(force)
+    key = (role, CACHE["ts"])
+    with _RESP_LOCK:
+        cached = _RESP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    # Not _DATA_LOCK: a refresh holds that for minutes and visitors must not wait for it.
+    with _ITEMS_LOCK:
+        snapshot = CACHE
+        comp, tx, ty, cu, pl, sk, fys, current_fy, previous_fy, today, yesterday, current_month, grand_rev, grand_qty, period_kpis = snapshot["data"]
+        key = (role, snapshot["ts"])
         with _RESP_LOCK:
             cached = _RESP_CACHE.get(key)
         if cached is not None:
             return cached
-    get_data(force)
-    with _DATA_LOCK:
-        snapshot = CACHE
-        comp, tx, ty, cu, pl, sk, fys, current_fy, previous_fy, today, yesterday, current_month, grand_rev, grand_qty, period_kpis = snapshot["data"]
-        key = (role, snapshot["ts"], live_inventory_version())
-        gz = _RESP_CACHE.get(key)
-        if gz is not None:
-            return gz
         if role == "employee":
-            comp, period_kpis = _employee_view(comp, period_kpis)
+            _, period_kpis = _employee_view([], period_kpis)
             grand_rev = 0
         payload = {
-            "inventory":     comp,
             "taxons":        tx,
             "types":         ty,
             "channels":      snapshot.get("channels", []),
@@ -28572,22 +28720,23 @@ def _build_role_gz(role, force=False):
             # Inventory already redacted above; avoid copying all event lists again.
             for field in ("website_payment_summary","website_returns_payment_summary","marketplace_returns_payment_summary"):
                 payload[field] = _employee_redact(payload[field])
+        started = time.monotonic()
+        gz = _json_payload_gzip(payload, comp, redact=(role == "employee"))
+        print(f"[perf] {role} payload {len(gz)/1048576:.1f} MB gzip in {time.monotonic()-started:.1f}s", flush=True)
+        built = (gz, hashlib.sha1(role.encode() + gz).hexdigest())
         with _RESP_LOCK:
-            gz = _RESP_CACHE.get(key)
-            if gz is None:
-                _serialize_start = time.monotonic()
-                gz = _json_payload_gzip(payload)
-                print(f"[perf] {role} payload {len(gz)/1048576:.1f} MB gzip in {time.monotonic()-_serialize_start:.1f}s", flush=True)
-                if CACHE["ts"] == snapshot["ts"] and _LIVE_INV["ver"] == key[2]:
-                    for _k in [k for k in _RESP_CACHE if k[1:] != key[1:]]:
-                        _RESP_CACHE.pop(_k, None)
-                    _RESP_CACHE[key] = gz
-    if role == "employee":
-        del comp
-    payload = None
-    _gc.collect()
+            if CACHE["ts"] == snapshot["ts"]:
+                for old in [k for k in _RESP_CACHE if k[1] != key[1]]:
+                    _RESP_CACHE.pop(old, None)
+                _RESP_CACHE[key] = built
     _malloc_trim()
-    return gz
+    return built
+
+
+def _prebuild_role_responses():
+    _build_role_gz("admin")
+    if os.environ.get("EMP_PASS"):
+        _build_role_gz("employee")
 
 
 @app.route("/api/data")
@@ -28611,11 +28760,15 @@ def api_data():
             }), 202
     _data_encoding = "gz" if "gzip" in (request.headers.get("Accept-Encoding") or "").lower() else "id"
     try:
-        gz = _build_role_gz(role, force=force)
+        if force and _request_refresh():
+            # A refresh outlasts the time limit of tunnels and proxies, so it runs in the background.
+            return jsonify({"refreshing": True, "data_ts": CACHE["ts"], "detail": _WARMUP.get("detail")}), 202
+        force = False
+        gz, body_tag = _build_role_gz(role)
     except Exception as exc:
         print("Dashboard refresh failed:", type(exc).__name__)
         return jsonify({"error": "Unable to refresh Supabase data. Previously loaded data is not replaced."}), 503
-    etag = hashlib.sha1(role.encode() + _data_encoding.encode() + gz).hexdigest()
+    etag = body_tag + "-" + _data_encoding
     if not force and request.if_none_match and request.if_none_match.contains(etag):
         resp = app.response_class(status=304)
         resp.set_etag(etag)
@@ -28662,7 +28815,9 @@ def api_live_inventory():
 
 @app.route("/api/warmup-status")
 def api_warmup_status():
-    return jsonify({**{k: v for k, v in _WARMUP.items() if not k.startswith("_")}, "ready": CACHE.get("data") is not None})
+    return jsonify({**{k: v for k, v in _WARMUP.items() if not k.startswith("_")}, "ready": CACHE.get("data") is not None,
+                    "data_ts": CACHE.get("ts") or 0, "refreshing": bool(_REFRESH["busy"] or _REFRESH["queued"]),
+                    "refresh_error": _REFRESH["error"]})
 _WEBSITE_RETURNS_CACHE = {"rows": None, "ts": 0.0, "source_rows": 0, "sheet_data_rows": 0, "ignored_non_website_rows": 0, "error": None, "source": "bluedart report · Bluedart return (gid 1316634902)", "source_kind": "bluedart", "source_warning": "", "order_status_by_order_id": {}}
 _WEBSITE_RETURNS_TTL = 300
 _WEBSITE_ORDER_AUDIT_CACHE = {"orders": None, "ts": 0.0, "error": None, "source_rows": 0}
@@ -30788,8 +30943,16 @@ def _apply_website_sp_target_override(rows):
     return rows
 
 
+_TARGET_BUILD_LOCK = threading.Lock()
+
+
 def _fetch_target_rows():
-    if _TARGET_CACHE["rows"] is not None and (time.time() - _TARGET_CACHE["ts"] < _TARGET_CACHE_TTL):
+    box = {"data": _TARGET_CACHE["rows"], "ts": _TARGET_CACHE["ts"]}
+    return _swr_get("target-sheet", box, max(1, _TARGET_CACHE_TTL), 12 * 3600, _fetch_target_rows_uncached, _TARGET_BUILD_LOCK)
+
+
+def _fetch_target_rows_uncached():
+    if _TARGET_CACHE["rows"] is not None and time.time() - _TARGET_CACHE["ts"] < 5:
         return _TARGET_CACHE["rows"]
     df = _fetch_csv_fresh(TARGET_URL)
     cols = list(df.columns)
@@ -30899,7 +31062,7 @@ def _build_production(channel_filter="", sku_query="", od1="", od2="", dd1="", d
     def _prod_meta_key(sku):
         key = str(sku or "").strip().upper()
         return _inventory_resolve_key(key, stock_map) or key
-    if _PROD_CACHE["rows"] is not None and (time.time() - _PROD_CACHE["ts"] < 60):
+    if _PROD_CACHE["rows"] is not None and (time.time() - _PROD_CACHE["ts"] < 180):
         rows_all = _PROD_CACHE["rows"]
     else:
         df = _fetch_csv_fresh(PRODUCTION_URL)
@@ -31519,6 +31682,19 @@ _TGT_WARM_LOCK = threading.Lock()
 _TGT_WARM = {"error": "", "since": 0.0}
 
 
+def _prewarm_slow_tabs():
+    """Target and Payments read several Google Sheets; have them ready in advance."""
+    for name, fn in (("payments", _build_payments), ("planning", _build_payments_planning),
+                     ("target-sheet", _fetch_target_rows), ("daily-glimpse", _drg_rows_swr),
+                     ("marketplace-glimpse", _fetch_drg_marketplace_source_rows)):
+        try:
+            started = time.time()
+            fn()
+            print(f"[prewarm] {name} ready in {time.time()-started:.1f}s", flush=True)
+        except Exception as exc:
+            print(f"[prewarm] {name} failed:", type(exc).__name__, str(exc)[:140], flush=True)
+
+
 def _prewarm_target(force=False):
     """Prepare Target tab data in the background so opening the tab does not wait."""
     if not _TGT_WARM_LOCK.acquire(blocking=False):
@@ -31650,7 +31826,7 @@ def api_operations_inventory():
         return jsonify({"error": f"Operations inventory load failed: {e}"}), 500
 WIP_RECV_URL = _sheet_link("WIP_RECV_LIVE_URL", optional=True) or _sheet_link("WIP_RECV_URL")
 _WIPRECV_CACHE = {"rows": None, "ts": 0.0}
-_WIPRECV_TTL = 60
+_WIPRECV_TTL = 180
 
 
 def _wipr_norm_order(v):
@@ -32611,7 +32787,28 @@ def _drg_source_position_col(frame, index):
         return None
 
 
+_DRG_MP_LOCK = threading.Lock()
+
+
 def _fetch_drg_marketplace_source_rows(force=False):
+    c = _DRG_MARKETPLACE_SOURCE_CACHE
+    age = time.time() - float(c["ts"] or 0)
+    if not force and c["rows"] is not None and _DRG_MARKETPLACE_SOURCE_TTL <= age < 3600:
+        _swr_refresh("marketplace-glimpse", lambda: _fetch_drg_marketplace_source_rows_locked(True))
+        return c["rows"], (c["meta"] or {})
+    return _fetch_drg_marketplace_source_rows_locked(force)
+
+
+def _fetch_drg_marketplace_source_rows_locked(force):
+    started = time.time()
+    with _DRG_MP_LOCK:
+        c = _DRG_MARKETPLACE_SOURCE_CACHE
+        if c["rows"] is not None and c["ts"] >= started:
+            return c["rows"], (c["meta"] or {})
+        return _fetch_drg_marketplace_source_rows_impl(force)
+
+
+def _fetch_drg_marketplace_source_rows_impl(force=False):
     if (not force and _DRG_MARKETPLACE_SOURCE_CACHE["rows"] is not None
             and time.time() - _DRG_MARKETPLACE_SOURCE_CACHE["ts"] < _DRG_MARKETPLACE_SOURCE_TTL):
         return _DRG_MARKETPLACE_SOURCE_CACHE["rows"], (_DRG_MARKETPLACE_SOURCE_CACHE["meta"] or {})
@@ -36559,7 +36756,7 @@ PAY_LEDGER_URL = _sheet_link("PAY_LEDGER_URL")
 PAY_TERMS_URL = _sheet_link("PAY_TERMS_URL")
 PAY_RECEIVED_URL = _sheet_link("PAY_RECEIVED_URL")
 _PAY_CACHE = {"data": None, "ts": 0}
-_PAY_CACHE_TTL = max(0, int(os.environ.get("PAY_CACHE_TTL_SECONDS", "30") or 30))
+_PAY_CACHE_TTL = max(0, int(os.environ.get("PAY_CACHE_TTL_SECONDS", "180") or 180))
 _PAY_RAW_LEDGER = {"data": {}, "ts": {}}
 _PAY_LOG_LIMIT = max(200, int(os.environ.get("PAY_LOG_MAX_ROWS", "750") or 750))
 _PAY_LEDGER_DETAIL_CACHE_TTL = max(0, int(os.environ.get("PAY_LEDGER_DETAIL_CACHE_TTL_SECONDS", "120") or 120))
@@ -36623,6 +36820,89 @@ def _fetch_payments_csv_slim(url, select_groups):
     raise last_err
 _PAY_OVERDUE_TARGET = {}
 _PAY_TARGET_FREEZE = {}
+_SWR_BUSY = set()
+_SWR_LOCK = threading.Lock()
+
+
+def _swr_refresh(name, fn):
+    """Run fn once in the background; a second call while it runs does nothing."""
+    with _SWR_LOCK:
+        if name in _SWR_BUSY:
+            return
+        _SWR_BUSY.add(name)
+    def run():
+        try:
+            fn()
+        except Exception as exc:
+            print(f"[{name}] background refresh failed:", type(exc).__name__, str(exc)[:160], flush=True)
+        finally:
+            with _SWR_LOCK:
+                _SWR_BUSY.discard(name)
+    threading.Thread(target=run, daemon=True, name="cn-swr-" + name).start()
+
+
+def _swr_get(name, cache, ttl, stale_max, build, lock):
+    """Fresh value; else an old one (no older than stale_max) while a new one is built."""
+    data, age = cache.get("data"), time.time() - float(cache.get("ts") or 0)
+    if data is not None and age < ttl:
+        return data
+    if data is not None and age < stale_max:
+        _swr_refresh(name, lambda: _swr_build(cache, build, lock))
+        return data
+    return _swr_build(cache, build, lock)
+
+
+def _swr_build(cache, build, lock):
+    started = time.time()
+    with lock:
+        # Someone else finished a build while this one waited.
+        if cache.get("data") is not None and float(cache.get("ts") or 0) >= started:
+            return cache["data"]
+        return build()
+
+
+# One download of the ledger sheet serves the Payments table and every customer ledger.
+_PAY_LEDGER_GROUPS = [
+    ("Date", "date", "invoice date", "txn date"),
+    ("Customer Name", "customer", "name", "party"),
+    ("Invoice No", "invoice", "inv no", "bill no", "voucher", "vch no", "vchno"),
+    ("Debit", "sum of debit", "invoice amount", "debit (invoice)", "debit_invoice", "dr"),
+    ("Credit", "sum of credit", "payment", "credit (payment)", "credit_payment", "cr"),
+    ("Particulars", "particular", "narration"),
+    ("Vch Type", "voucher type", "vch_type"),
+    ("Terms", "Payment Term", "payment terms", "credit days", "credit period", "term", "days"),
+    ("Due Date", "due date", "duedate", "payment due date"),
+    ("Tag", "tag", "Customer Tag", "customer tag", "Category", "category", "Type", "type"),
+    ("Balance", "sum of outstanding", "bal", "running balance"),
+    ("Company Details", "company"),
+]
+_PAY_LEDGER_FRAME = {"frame": None, "ts": 0.0}
+_PAY_LEDGER_LOCK = threading.Lock()
+
+
+def _payments_ledger_frame(max_age):
+    with _PAY_LEDGER_LOCK:
+        frame = _PAY_LEDGER_FRAME["frame"]
+        if frame is not None and time.time() - _PAY_LEDGER_FRAME["ts"] < max_age:
+            return frame
+        _PAY_LEDGER_FRAME["frame"] = None
+        frame = _fetch_payments_csv_slim(PAY_LEDGER_URL, _PAY_LEDGER_GROUPS)
+        _PAY_LEDGER_FRAME.update(frame=frame, ts=time.time())
+        return frame
+
+
+def _payments_ledger_columns(max_age, groups):
+    """The shared ledger, cut down to the columns one report asks for."""
+    frame = _payments_ledger_frame(max_age)
+    cols = [str(c).strip() for c in frame.columns]
+    picked = []
+    for group in groups:
+        col = find_col(cols, *group)
+        if col is not None and col not in picked:
+            picked.append(col)
+    out = frame.copy()
+    out.columns = cols
+    return out[[c for c in cols if c in picked]] if picked else out
 
 
 def _norm_name(s):
@@ -36667,10 +36947,41 @@ def _payments_received_name(value):
     return re.sub(r"^\s*CN\s*[-:]*\s*", "", raw, flags=re.I).strip()
 
 
+_PAY_BUILD_LOCK = threading.Lock()
+_PAY_STALE_MAX = max(600, int(os.environ.get("PAY_STALE_MAX_SECONDS", "1800") or 1800))
+
+
 def _build_payments():
-    if (_PAY_CACHE_TTL > 0 and _PAY_CACHE["data"] is not None
-            and (time.time() - _PAY_CACHE["ts"] < _PAY_CACHE_TTL)):
-        return _PAY_CACHE["data"]
+    return _swr_get("payments", _PAY_CACHE, _PAY_CACHE_TTL, _PAY_STALE_MAX, _build_payments_uncached, _PAY_BUILD_LOCK)
+
+
+def _build_payments_uncached():
+    # The three sheets are independent: download them at the same time.
+    _pay_pool = _cf.ThreadPoolExecutor(max_workers=3, thread_name_prefix="cn-pay")
+    _pay_terms_future = _pay_pool.submit(_fetch_payments_csv_slim, PAY_TERMS_URL, [
+                ("Customer Name", "customer", "Vendor_SBC", "vendor", "name"),
+                ("Payment Term", "payment terms", "terms", "term", "credit days", "credit period", "days", "payment term (days)", "term (days)"),
+                ("Tag", "type", "tag", "tag / type", "b2b/b2c", "customer type"),
+            ])
+    _pay_ledger_future = _pay_pool.submit(_payments_ledger_columns, 30, [
+            ("Date", "date", "invoice date", "txn date"),
+            ("Customer Name", "customer", "name", "party"),
+            ("Invoice No", "invoice", "inv no", "bill no", "voucher", "vch no", "vchno"),
+            ("Debit", "sum of debit", "invoice amount", "debit (invoice)", "debit_invoice", "dr"),
+            ("Credit", "sum of credit", "payment", "credit (payment)", "credit_payment", "cr"),
+            ("Particulars", "particular", "narration"),
+            ("Vch Type", "voucher type", "vch_type"),
+            ("Terms", "Payment Term", "payment terms", "credit days", "credit period", "term", "days"),
+            ("Due Date", "due date", "duedate", "payment due date"),
+            ("Tag", "tag", "Customer Tag", "customer tag", "Category", "category", "Type", "type"),
+        ])
+    _pay_recv_future = _pay_pool.submit(_fetch_payments_csv_slim, PAY_RECEIVED_URL, [
+                ("Date", "date", "received date", "txn date"),
+                ("Received From / Paid To", "Received From", "received from", "party", "customer"),
+                ("Recived", "Received", "received amount", "amount received", "inward"),
+                ("Type", "type", "Tag", "tag", "channel", "category"),
+            ])
+    _pay_pool.shutdown(wait=False)
     term_map = {}; tag_map = {}
     _tag_canon = {}
     def _canon_pay_tag(v):
@@ -36682,11 +36993,7 @@ def _build_payments():
             _tag_canon[key] = raw
         return _tag_canon[key]
     try:
-        terms_df = _fetch_payments_csv_slim(PAY_TERMS_URL, [
-            ("Customer Name", "customer", "Vendor_SBC", "vendor", "name"),
-            ("Payment Term", "payment terms", "terms", "term", "credit days", "credit period", "days", "payment term (days)", "term (days)"),
-            ("Tag", "type", "tag", "tag / type", "b2b/b2c", "customer type"),
-        ])
+        terms_df = _pay_terms_future.result()
         tcols = list(terms_df.columns)
         T_CUST = find_col(terms_df.columns, "Customer Name", "customer", "Vendor_SBC", "vendor", "name") or (tcols[0] if tcols else None)
         T_TERM = find_col(terms_df.columns, "Payment Term", "payment terms", "term", "credit days", "credit period", "days", "payment term (days)", "term (days)")
@@ -36708,18 +37015,7 @@ def _build_payments():
     else:
         month_end = date(today.year, today.month + 1, 1) - timedelta(days=1)
     month_start_g = date(today.year, today.month, 1)
-    led_df = _fetch_payments_csv_slim(PAY_LEDGER_URL, [
-        ("Date", "date", "invoice date", "txn date"),
-        ("Customer Name", "customer", "name", "party"),
-        ("Invoice No", "invoice", "inv no", "bill no", "voucher", "vch no", "vchno"),
-        ("Debit", "sum of debit", "invoice amount", "debit (invoice)", "debit_invoice", "dr"),
-        ("Credit", "sum of credit", "payment", "credit (payment)", "credit_payment", "cr"),
-        ("Particulars", "particular", "narration"),
-        ("Vch Type", "voucher type", "vch_type"),
-        ("Terms", "Payment Term", "payment terms", "credit days", "credit period", "term", "days"),
-        ("Due Date", "due date", "duedate", "payment due date"),
-        ("Tag", "tag", "Customer Tag", "customer tag", "Category", "category", "Type", "type"),
-    ])
+    led_df = _pay_ledger_future.result()
     lcols = list(led_df.columns)
     L_DATE = find_col(led_df.columns, "Date", "date", "invoice date", "txn date") or (lcols[0] if lcols else None)
     L_CUST = find_col(led_df.columns, "Customer Name", "customer", "name", "party")
@@ -36812,12 +37108,7 @@ def _build_payments():
     received_source_error = ""
     received_month_by_tag = {}
     try:
-        recv_df = _fetch_payments_csv_slim(PAY_RECEIVED_URL, [
-            ("Date", "date", "received date", "txn date"),
-            ("Received From / Paid To", "Received From", "received from", "party", "customer"),
-            ("Recived", "Received", "received amount", "amount received", "inward"),
-            ("Type", "type", "Tag", "tag", "channel", "category"),
-        ])
+        recv_df = _pay_recv_future.result()
         rcols = list(recv_df.columns)
         R_DATE = find_col(recv_df.columns, "Date", "date", "received date", "txn date")
         R_FROM = find_col(recv_df.columns, "Received From / Paid To", "Received From", "received from", "party", "customer")
@@ -37296,7 +37587,7 @@ def _load_payment_customer_ledger(customer_name):
     if key in cache and (_PAY_LEDGER_DETAIL_CACHE_TTL <= 0 or
                          now_ts - cache_ts.get(key, 0) < _PAY_LEDGER_DETAIL_CACHE_TTL):
         return cache[key]
-    df = _fetch_payments_csv_slim(PAY_LEDGER_URL, [
+    df = _payments_ledger_columns(_PAY_CACHE_TTL + 120, [
         ("Date", "date", "invoice date", "txn date"),
         ("Customer Name", "customer", "name", "party"),
         ("Invoice No", "invoice", "inv no", "bill no", "voucher", "vch no", "vchno"),
@@ -37373,7 +37664,7 @@ def _load_payment_customer_ledger(customer_name):
     return entries
 PAY_PLANNING_URL = _sheet_link("PAY_PLANNING_URL")
 _PLAN_CACHE = {"data": None, "ts": 0}
-_PLAN_CACHE_TTL = max(0, int(os.environ.get("PAY_PLAN_CACHE_TTL_SECONDS", "30") or 30))
+_PLAN_CACHE_TTL = max(0, int(os.environ.get("PAY_PLAN_CACHE_TTL_SECONDS", "180") or 180))
 
 
 def _plan_norm(v):
@@ -37403,10 +37694,14 @@ def _plan_percent(v, fallback=None):
     return round(num, 1)
 
 
+_PLAN_BUILD_LOCK = threading.Lock()
+
+
 def _build_payments_planning():
-    if (_PLAN_CACHE_TTL > 0 and _PLAN_CACHE["data"] is not None
-            and (time.time() - _PLAN_CACHE["ts"] < _PLAN_CACHE_TTL)):
-        return _PLAN_CACHE["data"]
+    return _swr_get("planning", _PLAN_CACHE, _PLAN_CACHE_TTL, _PAY_STALE_MAX, _build_payments_planning_uncached, _PLAN_BUILD_LOCK)
+
+
+def _build_payments_planning_uncached():
     today = now_ist().date()
     rows = []
     source_totals = None
@@ -37575,7 +37870,6 @@ def api_payments_planning():
     try:
         if request.args.get("force", "").lower() == "true":
             _PLAN_CACHE["data"] = None
-            _PAY_CACHE["data"] = None
         return jsonify(_build_payments_planning())
     except Exception as e:
         return jsonify({"error": f"planning build failed: {e}"}), 500
@@ -37589,6 +37883,8 @@ def api_payments():
         if request.args.get("force", "").lower() == "true":
             _PAY_CACHE["data"] = None
             _PLAN_CACHE["data"] = None
+            _PAY_LEDGER_FRAME["ts"] = 0
+            _PAY_RAW_LEDGER["data"].clear()
         return jsonify(_build_payments())
     except Exception as e:
         import traceback
@@ -39323,9 +39619,7 @@ def _warmup_and_refresh_loop():
     loaded_snapshot = _load_snapshot()
     if CACHE.get("data") is not None:
         try:
-            _build_role_gz("admin")
-            if os.environ.get("EMP_PASS"):
-                _build_role_gz("employee")
+            _prebuild_role_responses()
         except Exception as e:
             print("prebuild from snapshot failed:", str(e)[:100])
     if STARTUP_GRACE_SECONDS:
@@ -39353,14 +39647,13 @@ def _warmup_and_refresh_loop():
     if ok:
         _wstage("serializing", "Preparing compressed dashboard response…")
         try:
-            _build_role_gz("admin")
-            if os.environ.get("EMP_PASS"):
-                _build_role_gz("employee")
+            _prebuild_role_responses()
         except Exception as e:
             print("prebuild admin failed:", str(e)[:100])
         _wstage("ready", "Ready")
         print("WARMUP: data ready ✔")
         _prewarm_target(force=True)
+        threading.Thread(target=_prewarm_slow_tabs, daemon=True, name="cn-prewarm").start()
     else:
         print("WARMUP: initial load failed after retries — will keep trying in loop")
     while True:
@@ -39370,8 +39663,9 @@ def _warmup_and_refresh_loop():
             if CACHE.get("data") is not None and _WARMUP.get("stage") != "ready":
                 _wstage("ready", "Ready")
                 print("WARMUP: data ready ✔ (recovered)")
-            _build_role_gz("admin")
+            _prebuild_role_responses()
             _prewarm_target(force=True)
+            threading.Thread(target=_prewarm_slow_tabs, daemon=True, name="cn-prewarm").start()
             try:
                 import resource
                 _mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
@@ -39391,7 +39685,7 @@ def _cn_catalog_loop():
         cn_build_catalog(force=True)
         try:
             if _patch_cn_catalog_into_cached_data():
-                _build_role_gz("admin")
+                _prebuild_role_responses()
                 print("CN catalog patched into cached dashboard ✔")
         except Exception as e:
             print("post-CN cache patch failed:", str(e)[:120])
@@ -39403,12 +39697,145 @@ def _cn_catalog_loop():
             cn_build_catalog(force=True)
             try:
                 if _patch_cn_catalog_into_cached_data():
-                    _build_role_gz("admin")
+                    _prebuild_role_responses()
                     print("CN catalog names + website prices patched ✔")
             except Exception as e:
                 print("post-CN cache patch failed:", str(e)[:120])
         except Exception as e:
             print("CN catalog refresh failed:", str(e)[:120])
+# Finished report responses, shared by everyone with the same role. Seconds each stays fresh:
+_REPORT_TTL = {
+    "/api/rakhi-cities": 1800, "/api/daily_revenue_glimpse": 600, "/api/daily_revenue_glimpse_marketplace": 600,
+    "/api/at-risk": 600, "/api/daily-reporting": 300, "/api/website-returns": 600,
+    "/api/website-returns-overview": 600, "/api/website-oos": 300, "/api/target": 300,
+    "/api/production": 180, "/api/ops-support": 180, "/api/operations-inventory": 120,
+    "/api/taxon-details": 600, "/api/daily_target_report": 300, "/api/new_launch_daily": 600,
+    "/api/discount-leakage": 600, "/api/wip-receive": 180, "/api/payments": 180,
+    "/api/payments/planning": 180, "/api/payments/ledger": 180,
+}
+_REPORT_REFRESH_GAP = 30          # a repeated Refresh click inside this many seconds reuses the result
+_REPORT_STALE_MAX = 6 * 3600      # how old a result may be when its source is down
+_REPORT_MAX_ENTRIES, _REPORT_MAX_BYTES = 150, 60 * 1024 * 1024
+_REPORT_CACHE, _REPORT_FAIL, _REPORT_KEY_LOCKS = {}, {}, {}
+_REPORT_LOCK = threading.Lock()
+# Reports built at the same moment; more than this is what exhausts a small server.
+_REPORT_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get("REPORT_WORKERS", "3") or 3)))
+_WEBSITE_REPORTS = ("/api/website-returns", "/api/website-returns-overview", "/api/website-oos", "/api/rakhi-cities")
+
+
+def _report_response(entry, stale=False):
+    if "gzip" in (request.headers.get("Accept-Encoding") or "").lower():
+        resp = app.response_class(entry["gz"], mimetype="application/json")
+        resp.headers["Content-Encoding"] = "gzip"
+    else:
+        resp = app.response_class(_gzip_mod.decompress(entry["gz"]), mimetype="application/json")
+    resp.cn_final = True
+    resp.headers["Vary"] = "Accept-Encoding, Cookie"
+    resp.headers["X-CN-Cache"] = "stale" if stale else str(int(time.time() - entry["ts"]))
+    return resp
+
+
+def _report_busy():
+    resp = jsonify({"error": "The server is busy preparing other reports. Please try again in a few seconds."})
+    resp.status_code = 503
+    resp.headers["Retry-After"] = "5"
+    return resp
+
+
+def _cached_report(path, view):
+    from functools import wraps
+    ttl = _REPORT_TTL[path]
+
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        role = session.get("role")
+        if role not in ("admin", "employee") or CACHE.get("data") is None:
+            return view(*args, **kwargs)
+        query = tuple(sorted((k, v) for k, v in request.args.items(multi=True)
+                             if k not in ("_", "force", "fresh", "role", "cachebust")))
+        force = any((request.args.get(k) or "").strip().lower() in ("1", "true", "yes") for k in ("force", "fresh"))
+        key = (role, path, query)
+
+        def usable():
+            entry = _REPORT_CACHE.get(key)
+            if entry is None or entry["day"] != now_ist().date():
+                return None
+            age = time.time() - entry["ts"]
+            if force:
+                return entry if age < _REPORT_REFRESH_GAP else None
+            return entry if age < ttl and entry["data_ts"] == CACHE["ts"] else None
+
+        entry = usable()
+        if entry:
+            return _report_response(entry)
+        with _REPORT_LOCK:
+            gate = _REPORT_KEY_LOCKS.setdefault(key, threading.Lock())
+        # Everyone else asking for the same report waits for the first one's result.
+        if not gate.acquire(timeout=90):
+            return _report_busy()
+        try:
+            entry = usable()
+            if entry:
+                return _report_response(entry)
+            old = _REPORT_CACHE.get(key)
+            if old and time.time() - old["ts"] > _REPORT_STALE_MAX:
+                old = None
+            failed = _REPORT_FAIL.get(key)
+            if failed and not force and time.time() - failed[0] < 15:
+                if old:
+                    return _report_response(old, stale=True)
+                return app.response_class(failed[1], status=failed[2], mimetype="application/json")
+            if not _REPORT_SLOTS.acquire(timeout=60):
+                return _report_response(old, stale=True) if old else _report_busy()
+            try:
+                if force and path in _WEBSITE_REPORTS and time.time() - _WEBSITE_DB_FRAME["ts"] > 120:
+                    _WEBSITE_DB_FRAME["ts"] = 0
+                started = time.time()
+                data_ts = CACHE["ts"]
+                resp = app.make_response(view(*args, **kwargs))
+            finally:
+                _REPORT_SLOTS.release()
+            body = resp.get_data()
+            info = resp.get_json(silent=True) if len(body) < 4096 else {}
+            info = info if isinstance(info, dict) else {}
+            if resp.status_code != 200 or (info.get("error") and "rows" not in info):
+                if resp.status_code < 500 and resp.status_code != 200:
+                    return resp
+                _REPORT_FAIL[key] = (time.time(), body, resp.status_code)
+                if len(_REPORT_FAIL) > 300:
+                    _REPORT_FAIL.clear()
+                return _report_response(old, stale=True) if old else resp
+            if info.get("loading") or info.get("warming") or not resp.is_json:
+                return resp
+            _REPORT_FAIL.pop(key, None)
+            if role == "employee":
+                body = app.json.dumps(_employee_redact(json.loads(body))).encode("utf-8")
+            body = _strip_bt_numeric_bytes(body)
+            if re.search(rb'"warning":\s*"[^"]', body):
+                started = min(started, time.time() - ttl + 20)  # incomplete: try the source again soon
+            entry = {"ts": started, "data_ts": data_ts, "day": now_ist().date(),
+                     "gz": _gzip_mod.compress(body, compresslevel=3, mtime=0)}
+            with _REPORT_LOCK:
+                _REPORT_CACHE.pop(key, None)
+                _REPORT_CACHE[key] = entry
+                total = sum(len(e["gz"]) for e in _REPORT_CACHE.values())
+                while len(_REPORT_CACHE) > 1 and (len(_REPORT_CACHE) > _REPORT_MAX_ENTRIES or total > _REPORT_MAX_BYTES):
+                    oldest = next(iter(_REPORT_CACHE))
+                    total -= len(_REPORT_CACHE.pop(oldest)["gz"])
+                if len(_REPORT_KEY_LOCKS) > 600:
+                    for k in [k for k, g in _REPORT_KEY_LOCKS.items() if k not in _REPORT_CACHE and not g.locked()]:
+                        _REPORT_KEY_LOCKS.pop(k, None)
+            return _report_response(entry)
+        finally:
+            gate.release()
+    return wrapper
+
+
+for _rule in list(app.url_map.iter_rules()):
+    if str(_rule) in _REPORT_TTL and "GET" in _rule.methods:
+        app.view_functions[_rule.endpoint] = _cached_report(str(_rule), app.view_functions[_rule.endpoint])
+
+
 IS_DEPLOY = bool(os.environ.get("DEPLOY") or os.environ.get("RENDER")
                  or os.environ.get("RAILWAY_ENVIRONMENT")
                  or os.environ.get("RAILWAY_PUBLIC_DOMAIN")
